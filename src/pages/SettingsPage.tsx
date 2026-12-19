@@ -18,7 +18,7 @@ import { Badge, Button, Card, Input, Select } from '../components/ui';
 type SettingsTab = 'general' | 'appearance' | 'categories' | 'security';
 
 export function SettingsPage() {
-  const { user, categories, updateProfile, refreshReferenceData, logout, toast } = useApp();
+  const { user, persistence, categories, updateProfile, refreshReferenceData, logout, toast } = useApp();
   const [tab, setTab] = useState<SettingsTab>('general');
 
   // General
@@ -342,6 +342,25 @@ export function SettingsPage() {
 
       {tab === 'security' && (
         <div key="security" className="space-y-4 tab-enter">
+          <Card className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--ink)] flex items-center gap-2">
+                Database Storage Status
+                <Badge tone={persistence?.isPersistentCloud ? 'income' : persistence?.ephemeralWarning ? 'expense' : 'accent'}>
+                  {persistence?.isPersistentCloud ? 'Persistent Cloud' : persistence?.ephemeralWarning ? 'Ephemeral Warning' : 'Local SQLite'}
+                </Badge>
+              </h2>
+              <p className="text-xs text-[var(--ink-muted)] mt-1">
+                Engine: <strong>{persistence?.label || 'Local SQLite'}</strong>
+                {persistence?.ephemeralWarning
+                  ? ' — Set DATABASE_URL (free Neon / Supabase Postgres) on Render so your data is never wiped when idle.'
+                  : persistence?.isPersistentCloud
+                    ? ' — Your accounts, passwords, and sessions survive restarts and sleep permanently.'
+                    : ' — Saved safely on this computer.'}
+              </p>
+            </div>
+          </Card>
+
           <Card className="p-5">
             <h2 className="text-sm font-semibold text-[var(--ink)] mb-3">Change Password</h2>
             <form onSubmit={changePassword} className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">

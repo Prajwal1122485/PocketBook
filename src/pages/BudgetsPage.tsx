@@ -6,6 +6,7 @@ import { useApp } from '../context/AuthContext';
 import type { SavingsGoal } from '../types';
 import { Badge, Button, Card, Input, Modal, Select } from '../components/ui';
 import { AnimatedMoney } from '../components/AnimatedNumber';
+import { AllowanceCalculator } from '../components/AllowanceCalculator';
 
 interface BudgetResponse {
   cycle: { label: string; daysRemaining: number };
@@ -18,7 +19,7 @@ interface BudgetResponse {
 }
 
 export function BudgetsPage() {
-  const { user, accounts, dataVersion, bumpData, toast } = useApp();
+  const { user, accounts, dataVersion, bumpData, toast, triggerSplash } = useApp();
   const currency = user?.currency || 'INR';
 
   const [budgetData, setBudgetData] = useState<BudgetResponse | null>(null);
@@ -125,6 +126,7 @@ export function BudgetsPage() {
       setContribAmount('');
       setContribNote('');
       bumpData();
+      triggerSplash();
       toast(contribAddTracker ? 'Saved & added to your tracker!' : 'Savings goal updated!');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Failed to save contribution', 'error');
@@ -261,6 +263,9 @@ export function BudgetsPage() {
           )}
         </Card>
       </form>
+
+      {/* Interactive Student Allowance & Daily Safe-Spend Planner */}
+      <AllowanceCalculator />
 
       {/* College Student Savings Goals */}
       <div>

@@ -1,9 +1,10 @@
-import { useState } from 'react';
-import { Menu, Moon, Plus, Sun } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Menu, Moon, Plus, Search, Sun } from 'lucide-react';
 import { AppProvider, useApp } from './context/AuthContext';
 import { AuthScreen } from './components/AuthScreen';
 import { Sidebar } from './components/Sidebar';
 import { TransactionModal } from './components/TransactionModal';
+import { CommandPalette } from './components/CommandPalette';
 import { DashboardPage } from './pages/DashboardPage';
 import { TransactionsPage } from './pages/TransactionsPage';
 import { CalendarPage } from './pages/CalendarPage';
@@ -18,6 +19,18 @@ import { Button } from './components/ui';
 function AppShell() {
   const { user, loading, route, openTxModal, updateProfile } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   if (loading) {
     return (
@@ -97,6 +110,25 @@ function AppShell() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={() => setCmdOpen(true)}
+              className="hidden md:inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[var(--surface)]/85 border border-[var(--border)] text-xs text-[var(--ink-muted)] hover:border-[var(--border-strong)] hover:text-[var(--ink)] cursor-pointer btn-animated"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Quick jump...</span>
+              <kbd className="text-[0.62rem] font-mono-nums px-1.5 py-0.5 rounded bg-[var(--surface-muted)] border border-[var(--border)]">
+                Ctrl+K
+              </kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Quick search"
+              className="md:hidden p-2 rounded-lg text-[var(--ink-secondary)] hover:bg-[var(--surface-muted)] cursor-pointer btn-animated"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
               onClick={toggleDarkMode}
               title={user.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
               aria-label="Toggle theme"
@@ -120,6 +152,7 @@ function AppShell() {
       </div>
 
       <TransactionModal />
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
     </div>
   );
 }

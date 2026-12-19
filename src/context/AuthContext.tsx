@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { api } from '../lib/api';
-import type { Account, Cashbook, Category, RouteId, Transaction, TxType, User } from '../types';
+import { SplashBurst } from '../components/SplashBurst';
+import type { Account, Cashbook, Category, PersistenceMeta, RouteId, Transaction, TxType, User } from '../types';
 
 export interface TxModalDefaults {
   type?: TxType;
@@ -18,6 +19,7 @@ interface ToastItem {
 
 interface AppContextValue {
   user: User | null;
+  persistence: PersistenceMeta | null;
   loading: boolean;
   accounts: Account[];
   totalBalanceCents: number;
@@ -42,12 +44,15 @@ interface AppContextValue {
   txModalOpen: boolean;
   txModalDefaults: TxModalDefaults;
   toast: (message: string, tone?: 'success' | 'error' | 'info') => void;
+  triggerSplash: () => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [user, setUserState] = useState<User | null>(null);
+  const [persistence, setPersistence] = useState<PersistenceMeta | null>(null);
+  const [splashId, setSplashId] = useState(0);
   const [loading, setLoading] = useState(true);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [totalBalanceCents, setTotalBalanceCents] = useState(0);
@@ -109,13 +114,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshReferenceData();
   }, [refreshReferenceData]);
 
+  const triggerSplash = useCallback(() => {
+    setSplashId((n) => n + 1);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const res = await api<{ user: User }>('/api/auth/me');
+        const res = await api<{ user: User; persistence?: PersistenceMeta }>('/api/auth/me');
         if (!cancelled) {
           setUser(res.user);
+          if (res.persistence) setPersistence(res.persistence);
           await refreshReferenceData();
         }
       } catch {
@@ -128,6 +138,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
     };
   }, [setUser, refreshReferenceData]);
+
+  // Subtle session keep-alive ping every 10 minutes while tab is active
+  useEffect(() => {
+    if (!user) return;
+    const timer = setInterval(() => {
+      api<{ persistence?: PersistenceMeta }>('/api/auth/me')
+        .then((res) => {
+          if (res.persistence) setPersistence(res.persistence);
+        })
+        .catch(() => undefined);
+    }, 10 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [user]);
 
   const updateProfile = useCallback(
     async (patch: Partial<User>) => {
@@ -166,6 +189,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <AppContext.Provider
       value={{
         user,
+        persistence,
         loading,
         accounts,
         totalBalanceCents,
@@ -190,9 +214,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         txModalOpen,
         txModalDefaults,
         toast,
+        triggerSplash,
       }}
     >
       {children}
+      <SplashBurst burstId={splashId} />
       {/* Toast stack */}
       <div className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 max-w-sm no-print pointer-events-none">
         {toasts.map((t) => (

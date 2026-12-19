@@ -2,7 +2,7 @@ services:
   - type: web
     name: pocketbook
     runtime: docker
-    plan: starter
+    plan: free
     region: singapore
     healthCheckPath: /api/health
     autoDeploy: true
@@ -13,9 +13,7 @@ services:
         value: 0.0.0.0
       - key: POCKETBOOK_HTTPS
         value: "1"
-      - key: POCKETBOOK_DB_PATH
-        value: /var/data/pocketbook.sqlite
-    disk:
-      name: pocketbook-data
-      mountPath: /var/data
-      sizeGB: 1
+      # Paste your free Neon / Supabase / Render Postgres connection string here
+      # so accounts, logins, and expenses NEVER reset when Render sleeps!
+      - key: DATABASE_URL
+        sync: false

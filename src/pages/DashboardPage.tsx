@@ -35,6 +35,7 @@ import { useApp } from '../context/AuthContext';
 import type { DashboardData } from '../types';
 import { Badge, Button, Card, EmptyState } from '../components/ui';
 import { AnimatedMoney } from '../components/AnimatedNumber';
+import { PocketMascot } from '../components/PocketMascot';
 
 export function DashboardPage() {
   const { user, dataVersion, openTxModal, setRoute, setFilterAccountId, setFilterCashbookId } = useApp();
@@ -75,7 +76,7 @@ export function DashboardPage() {
     );
   }
 
-  const { kpis, cycle, accounts, expenseBreakdown, trendSeries, recentTransactions, goals, splitsSummary, cashbooks } = data;
+  const { kpis, cycle, accounts, expenseBreakdown, trendSeries, recentTransactions, goals, splitsSummary, cashbooks, insights, persistence } = data;
   const activeAccounts = accounts.filter((a) => !a.isArchived);
   const budgetPct =
     kpis.monthlyExpenseBudgetCents > 0
@@ -91,17 +92,55 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-6 animate-in">
-      {/* Header + Cycle switcher */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-        <div>
-          <p className="text-xs font-medium text-[var(--ink-muted)]">
-            {cycleOffset === 0 ? 'Current cycle' : 'Viewing cycle'} · Starts day {user?.monthlyStartDay || 1}
-          </p>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--ink)] mt-0.5">
-            Good to see you, {user?.name.split(' ')[0]}
-          </h1>
+      {/* Warning if running on Render without persistent DATABASE_URL */}
+      {persistence?.ephemeralWarning && (
+        <div className="p-3.5 rounded-xl bg-[var(--warn-soft)] border border-[var(--warn)]/30 text-xs text-[var(--warn)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span>
+            <strong>Action needed for permanent storage:</strong> Render free tier wipes local SQLite files when idle.
+            Set a free <code>DATABASE_URL</code> (Neon or Supabase Postgres) in Render Environment Variables to save all accounts forever.
+          </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+      )}
+
+      {/* Modern Hero Welcome Banner with Animated Mascot */}
+      <Card className="p-5 sm:p-6 hero-card-glow flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-4 min-w-0 relative z-10">
+          <PocketMascot mood={insights?.healthMood || 'steady'} />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[0.7rem] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                {insights?.healthMood === 'great'
+                  ? 'Saving Strong'
+                  : insights?.healthMood === 'alert'
+                    ? 'Over Budget'
+                    : insights?.healthMood === 'caution'
+                      ? 'Watch Spending'
+                      : cycleOffset === 0
+                        ? 'Current Cycle'
+                        : 'Past Cycle'}
+              </span>
+              {persistence?.isPersistentCloud && (
+                <span className="inline-flex items-center gap-1 text-[0.68rem] font-medium text-[var(--income)]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--income)] animate-pulse" />
+                  Cloud Saved
+                </span>
+              )}
+            </div>
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--ink)] mt-1 truncate">
+              Good to see you, {user?.name.split(' ')[0]}
+            </h1>
+            <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+              {insights?.healthMood === 'great'
+                ? `Awesome pace — you're saving ${kpis.savingsRate}% of your income this cycle!`
+                : insights?.healthMood === 'alert'
+                  ? `You've crossed your monthly budget cap. Let's review your top categories.`
+                  : insights?.topCategory
+                    ? `Top spend: ${insights.topCategory.name} (${insights.topCategory.sharePct}%) · Cycle starts day ${user?.monthlyStartDay || 1}`
+                    : `Cycle starts day ${user?.monthlyStartDay || 1} · Log even tiny ₹5 expenses in 1 click.`}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 relative z-10 shrink-0">
           <div className="inline-flex items-center bg-[var(--surface)] border border-[var(--border)] rounded-lg p-0.5">
             <button
               type="button"
@@ -131,7 +170,7 @@ export function DashboardPage() {
             <Printer className="w-3.5 h-3.5" /> Print
           </Button>
         </div>
-      </div>
+      </Card>
 
       {/* FRONT INTERFACE HERO: Balance, Income, Expenses */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 stagger-children">
@@ -225,6 +264,36 @@ export function DashboardPage() {
           </div>
         </Card>
       </div>
+
+      {/* Smart Student Insights Strip */}
+      {insights && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 stagger-children">
+          <Card className="p-3.5">
+            <p className="text-[0.68rem] uppercase tracking-wider text-[var(--ink-muted)] font-semibold">Avg Spend / Day</p>
+            <p className="font-mono-nums text-base font-semibold text-[var(--ink)] mt-1">
+              <AnimatedMoney valueCents={insights.avgDailySpendCents} currency={currency} compact />
+            </p>
+          </Card>
+          <Card className="p-3.5">
+            <p className="text-[0.68rem] uppercase tracking-wider text-[var(--ink-muted)] font-semibold">Top Category</p>
+            <p className="text-base font-semibold text-[var(--ink)] mt-1 truncate">
+              {insights.topCategory ? `${insights.topCategory.name} (${insights.topCategory.sharePct}%)` : '—'}
+            </p>
+          </Card>
+          <Card className="p-3.5">
+            <p className="text-[0.68rem] uppercase tracking-wider text-[var(--ink-muted)] font-semibold">Projected Cycle End</p>
+            <p className="font-mono-nums text-base font-semibold text-[var(--ink)] mt-1">
+              <AnimatedMoney valueCents={insights.projectedMonthEndBalanceCents} currency={currency} compact />
+            </p>
+          </Card>
+          <Card className="p-3.5">
+            <p className="text-[0.68rem] uppercase tracking-wider text-[var(--ink-muted)] font-semibold">Balance Runway</p>
+            <p className="font-mono-nums text-base font-semibold text-[var(--ink)] mt-1">
+              {insights.runwayDays === null ? '∞ days' : `~${insights.runwayDays} days`}
+            </p>
+          </Card>
+        </div>
+      )}
 
       {/* Individual Source Balances (Bank Accounts & Cash) */}
       <div>

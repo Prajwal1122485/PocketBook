@@ -15,7 +15,7 @@ describe('Pocketbook API & Security Suite', () => {
   let personalCbId = '';
 
   before(async () => {
-    const db = initDatabase(':memory:');
+    const db = await initDatabase(':memory:');
     const app = createApp(db);
     await new Promise<void>((resolve) => {
       server = app.listen(0, '127.0.0.1', () => resolve());
@@ -294,5 +294,15 @@ describe('Pocketbook API & Security Suite', () => {
     assert.equal(rec.status, 201);
     const logged = await req('POST', `/api/recurring/${rec.json.id}/log`, { cookie: cookieA });
     assert.equal(logged.status, 201);
+
+    // Health check reports persistence metadata
+    const health = await req('GET', '/api/health');
+    assert.equal(health.status, 200);
+    assert.ok(health.json.persistence);
+
+    // Dashboard returns smart student insights
+    const dash = await req('GET', '/api/dashboard', { cookie: cookieA });
+    assert.equal(dash.status, 200);
+    assert.ok(dash.json.insights);
   });
 });

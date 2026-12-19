@@ -28,6 +28,7 @@ export function TransactionModal() {
     bumpData,
     refreshReferenceData,
     toast,
+    triggerSplash,
   } = useApp();
 
   const editing = txModalDefaults.editingTx || null;
@@ -194,6 +195,7 @@ export function TransactionModal() {
         toast('Entry updated');
       } else {
         await api('/api/transactions', { method: 'POST', body });
+        if (type === 'income') triggerSplash();
         toast(
           type === 'income'
             ? `Added ${formatMoney(amountCents, user?.currency)} income`

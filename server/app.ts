@@ -3,8 +3,7 @@ import fs from 'node:fs';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import { z } from 'zod';
-import type { DatabaseSync } from 'node:sqlite';
-import { seedUserDefaults, logSecurityEvent } from './db.js';
+import { seedUserDefaults, logSecurityEvent, type DbClient } from './db.js';
 import {
   hashPassword,
   verifyPassword,
@@ -53,12 +52,12 @@ function sanitizeUser(u: UserRow) {
     email: u.email,
     collegeName: u.college_name || '',
     currency: u.currency,
-    monthlyStartDay: u.monthly_start_day,
+    monthlyStartDay: Number(u.monthly_start_day || 1),
     theme: u.theme,
     accent: u.accent,
     fontSize: u.font_size,
-    monthlyExpenseBudgetCents: u.monthly_expense_budget_cents,
-    monthlySavingsTargetCents: u.monthly_savings_target_cents,
+    monthlyExpenseBudgetCents: Number(u.monthly_expense_budget_cents || 0),
+    monthlySavingsTargetCents: Number(u.monthly_savings_target_cents || 0),
     createdAt: u.created_at,
   };
 }
@@ -82,8 +81,8 @@ function setSessionCookie(res: Response, rawToken: string, maxAgeMs: number, req
   });
 }
 
-const PERSISTENT_SESSION_MS = 365 * 24 * 60 * 60 * 1000; // 1 year sliding persistent login
-const SHORT_SESSION_MS = 24 * 60 * 60 * 1000; // 24 hours when unchecked
+const PERSISTENT_SESSION_MS = 365 * 24 * 60 * 60 * 1000;
+const SHORT_SESSION_MS = 24 * 60 * 60 * 1000;
 
 function clearSessionCookie(res: Response): void {
   res.clearCookie(SESSION_COOKIE_NAME, {
@@ -98,47 +97,57 @@ const isoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD da
 const positiveCentsSchema = z.number().int().positive().max(10_000_000_000);
 const nonNegCentsSchema = z.number().int().min(0).max(10_000_000_000);
 
-export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
+export function createApp(db: DbClient, options?: { staticDir?: string }) {
   const app = express();
   app.disable('x-powered-by');
   if (process.env.NODE_ENV === 'production') {
     app.set('trust proxy', 1);
   }
   app.use(securityHeaders);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '5mb' }));
   app.use(cookieParser());
   app.use('/api', csrfGuard);
 
-  // Helper: compute account balances for a user
-  function getAccountsWithBalances(userId: string) {
-    const accounts = db
-      .prepare('SELECT * FROM accounts WHERE user_id = ? ORDER BY is_archived ASC, sort_order ASC, created_at ASC')
-      .all(userId) as Array<Record<string, unknown>>;
+  function getPersistenceMeta() {
+    const ephemeralWarning = Boolean(process.env.RENDER && !db.isPersistentCloud && !process.env.POCKETBOOK_DISK_MOUNTED);
+    return {
+      engine: db.engine,
+      isPersistentCloud: db.isPersistentCloud,
+      label: db.dbLocationLabel,
+      ephemeralWarning,
+    };
+  }
 
-    const txRows = db
-      .prepare(`
-        SELECT type, amount_cents, account_id, to_account_id, affects_balance
-        FROM transactions
-        WHERE user_id = ? AND affects_balance = 1
-      `)
-      .all(userId) as Array<{
+  async function getAccountsWithBalances(userId: string) {
+    const accounts = await db.all<Record<string, unknown>>(
+      'SELECT * FROM accounts WHERE user_id = ? ORDER BY is_archived ASC, sort_order ASC, created_at ASC',
+      userId,
+    );
+
+    const txRows = await db.all<{
       type: string;
-      amount_cents: number;
+      amount_cents: number | string;
       account_id: string;
       to_account_id: string | null;
       affects_balance: number;
-    }>;
+    }>(
+      `SELECT type, amount_cents, account_id, to_account_id, affects_balance
+       FROM transactions
+       WHERE user_id = ? AND affects_balance = 1`,
+      userId,
+    );
 
     const inflow = new Map<string, number>();
     const outflow = new Map<string, number>();
     for (const tx of txRows) {
+      const amt = Number(tx.amount_cents || 0);
       if (tx.type === 'income') {
-        inflow.set(tx.account_id, (inflow.get(tx.account_id) || 0) + tx.amount_cents);
+        inflow.set(tx.account_id, (inflow.get(tx.account_id) || 0) + amt);
       } else if (tx.type === 'expense') {
-        outflow.set(tx.account_id, (outflow.get(tx.account_id) || 0) + tx.amount_cents);
+        outflow.set(tx.account_id, (outflow.get(tx.account_id) || 0) + amt);
       } else if (tx.type === 'transfer' && tx.to_account_id) {
-        outflow.set(tx.account_id, (outflow.get(tx.account_id) || 0) + tx.amount_cents);
-        inflow.set(tx.to_account_id, (inflow.get(tx.to_account_id) || 0) + tx.amount_cents);
+        outflow.set(tx.account_id, (outflow.get(tx.account_id) || 0) + amt);
+        inflow.set(tx.to_account_id, (inflow.get(tx.to_account_id) || 0) + amt);
       }
     }
 
@@ -152,7 +161,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       const inc = inflow.get(id) || 0;
       const out = outflow.get(id) || 0;
       const balanceCents = opening + inc - out;
-      const isArchived = Boolean(acc.is_archived);
+      const isArchived = Boolean(Number(acc.is_archived || 0));
       if (!isArchived) {
         totalBalanceCents += balanceCents;
         if (acc.type === 'cash') cashTotalCents += balanceCents;
@@ -168,7 +177,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         inflowCents: inc,
         outflowCents: out,
         balanceCents,
-        isDefault: Boolean(acc.is_default),
+        isDefault: Boolean(Number(acc.is_default || 0)),
         isArchived,
         color: String(acc.color || '#1B5E48'),
         sortOrder: Number(acc.sort_order || 0),
@@ -179,30 +188,32 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     return { accounts: enriched, totalBalanceCents, bankTotalCents, cashTotalCents };
   }
 
-  function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
     const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
     if (!rawToken || typeof rawToken !== 'string') {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
     const tokenHash = hashToken(rawToken);
-    const session = db
-      .prepare('SELECT id, user_id, expires_at FROM sessions WHERE token_hash = ?')
-      .get(tokenHash) as { id: string; user_id: string; expires_at: string } | undefined;
+    const session = await db.get<{ id: string; user_id: string; expires_at: string }>(
+      'SELECT id, user_id, expires_at FROM sessions WHERE token_hash = ?',
+      tokenHash,
+    );
 
     if (!session) {
       clearSessionCookie(res);
       res.status(401).json({ error: 'Session expired. Please sign in again.' });
       return;
     }
-    if (new Date(session.expires_at).getTime() <= Date.now()) {
-      db.prepare('DELETE FROM sessions WHERE id = ?').run(session.id);
+    const expiresMs = new Date(session.expires_at).getTime();
+    if (expiresMs <= Date.now()) {
+      await db.run('DELETE FROM sessions WHERE id = ?', session.id);
       clearSessionCookie(res);
       res.status(401).json({ error: 'Session expired. Please sign in again.' });
       return;
     }
 
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.user_id) as UserRow | undefined;
+    const user = await db.get<UserRow>('SELECT * FROM users WHERE id = ?', session.user_id);
     if (!user) {
       clearSessionCookie(res);
       res.status(401).json({ error: 'Account not found.' });
@@ -210,22 +221,20 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
 
     const nowIso = new Date().toISOString();
-    const expiresMs = new Date(session.expires_at).getTime();
-    // Sliding expiration: automatically keep persistent sessions alive whenever the user opens the app
     const remainingMs = expiresMs - Date.now();
     if (remainingMs > SHORT_SESSION_MS && remainingMs < PERSISTENT_SESSION_MS - 24 * 60 * 60 * 1000) {
       const renewedExpires = new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString();
-      db.prepare('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?').run(nowIso, renewedExpires, session.id);
+      await db.run('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?', nowIso, renewedExpires, session.id);
       setSessionCookie(res, rawToken, PERSISTENT_SESSION_MS, req);
     } else {
-      db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(nowIso, session.id);
+      await db.run('UPDATE sessions SET last_seen_at = ? WHERE id = ?', nowIso, session.id);
     }
     req.user = user;
     req.sessionId = session.id;
     next();
   }
 
-  function createSessionForUser(req: Request, res: Response, userId: string, rememberMe: boolean) {
+  async function createSessionForUser(req: Request, res: Response, userId: string, rememberMe: boolean) {
     const maxAgeMs = rememberMe ? PERSISTENT_SESSION_MS : SHORT_SESSION_MS;
     const { rawToken, tokenHash } = createSessionToken();
     const sessionId = createId('ses');
@@ -234,18 +243,36 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     const userAgent = String(req.get('user-agent') || '').slice(0, 240);
     const ip = getClientIp(req);
 
-    db.prepare(`
-      INSERT INTO sessions (id, user_id, token_hash, user_agent, ip, created_at, last_seen_at, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(sessionId, userId, tokenHash, userAgent, ip, now, now, expiresAt);
+    await db.run(
+      `INSERT INTO sessions (id, user_id, token_hash, user_agent, ip, created_at, last_seen_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      sessionId,
+      userId,
+      tokenHash,
+      userAgent,
+      ip,
+      now,
+      now,
+      expiresAt,
+    );
 
     setSessionCookie(res, rawToken, maxAgeMs, req);
     return sessionId;
   }
 
-  // Health check
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'pocketbook', timestamp: new Date().toISOString() });
+  // Health check (also reports persistence status so Render/ops can verify DB)
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await db.get('SELECT 1 as ok');
+      res.json({
+        ok: true,
+        service: 'pocketbook',
+        timestamp: new Date().toISOString(),
+        persistence: getPersistenceMeta(),
+      });
+    } catch {
+      res.status(503).json({ ok: false, error: 'Database unavailable' });
+    }
   });
 
   // ---------------- AUTH ROUTES ----------------
@@ -263,7 +290,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     cashOpeningBalanceCents: nonNegCentsSchema.optional().default(0),
   });
 
-  app.post('/api/auth/signup', (req, res) => {
+  app.post('/api/auth/signup', async (req, res) => {
     const ip = getClientIp(req);
     const rl = checkAuthRateLimit(`signup:${ip}`, 15, 15 * 60 * 1000);
     if (!rl.allowed) {
@@ -284,7 +311,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
 
     const email = data.email.toLowerCase();
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const existing = await db.get('SELECT id FROM users WHERE LOWER(email) = LOWER(?)', email);
     if (existing) {
       res.status(409).json({ error: 'An account with this email already exists.' });
       return;
@@ -294,15 +321,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     const { hash, salt } = hashPassword(data.password);
     const now = new Date().toISOString();
 
-    try {
-      db.exec('BEGIN');
-      db.prepare(`
-        INSERT INTO users (
+    await db.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO users (
           id, name, email, password_hash, password_salt, college_name,
           currency, monthly_start_day, theme, accent, font_size, created_at, updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'light', 'forest', 'md', ?, ?)
-      `).run(
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'light', 'forest', 'md', ?, ?)`,
         userId,
         data.name,
         email,
@@ -315,7 +339,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         now,
       );
 
-      seedUserDefaults(db, userId, {
+      await seedUserDefaults(tx, userId, {
         bankName: data.bankName,
         bankLabel: data.bankLabel || `${data.bankName} Primary`,
         bankLast4: data.bankLast4.replace(/\D/g, '').slice(-4),
@@ -323,20 +347,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         cashOpeningCents: data.cashOpeningBalanceCents,
       });
 
-      logSecurityEvent(db, userId, 'signup', ip, `Account created with default bank ${data.bankName}`);
-      db.exec('COMMIT');
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
-      }
-      throw err;
-    }
+      await logSecurityEvent(tx, userId, 'signup', ip, `Account created with default bank ${data.bankName}`);
+    });
 
-    const sessionId = createSessionForUser(req, res, userId, true);
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as unknown as UserRow;
-    res.status(201).json({ user: sanitizeUser(user), sessionId });
+    const sessionId = await createSessionForUser(req, res, userId, true);
+    const user = (await db.get<UserRow>('SELECT * FROM users WHERE id = ?', userId))!;
+    res.status(201).json({ user: sanitizeUser(user), sessionId, persistence: getPersistenceMeta() });
   });
 
   const loginSchema = z.object({
@@ -345,7 +361,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     rememberMe: z.boolean().optional().default(true),
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const ip = getClientIp(req);
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -356,50 +372,51 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     const rateKey = `login:${ip}:${email}`;
     const rl = checkAuthRateLimit(rateKey, 8, 15 * 60 * 1000);
     if (!rl.allowed) {
-      logSecurityEvent(db, null, 'login_rate_limited', ip, `Rate limited for ${email}`);
+      await logSecurityEvent(db, null, 'login_rate_limited', ip, `Rate limited for ${email}`);
       res.status(429).json({
         error: `Too many failed attempts. Please wait ${rl.retryAfterSeconds} seconds before trying again.`,
       });
       return;
     }
 
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email) as UserRow | undefined;
+    const user = await db.get<UserRow>('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', email);
     if (!user || !verifyPassword(parsed.data.password, user.password_hash, user.password_salt)) {
-      logSecurityEvent(db, user?.id || null, 'login_failed', ip, `Failed sign-in attempt for ${email}`);
+      await logSecurityEvent(db, user?.id || null, 'login_failed', ip, `Failed sign-in attempt for ${email}`);
       res.status(401).json({ error: 'Incorrect email or password.' });
       return;
     }
 
     resetAuthRateLimit(rateKey);
-    const sessionId = createSessionForUser(req, res, user.id, parsed.data.rememberMe);
-    logSecurityEvent(db, user.id, 'login_success', ip, 'Signed in successfully');
-    res.json({ user: sanitizeUser(user), sessionId });
+    const sessionId = await createSessionForUser(req, res, user.id, parsed.data.rememberMe);
+    await logSecurityEvent(db, user.id, 'login_success', ip, 'Signed in successfully');
+    res.json({ user: sanitizeUser(user), sessionId, persistence: getPersistenceMeta() });
   });
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', async (req, res) => {
     const rawToken = req.cookies?.[SESSION_COOKIE_NAME];
     if (rawToken && typeof rawToken === 'string') {
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(rawToken));
+      await db.run('DELETE FROM sessions WHERE token_hash = ?', hashToken(rawToken));
     }
     clearSessionCookie(res);
     res.json({ ok: true });
   });
 
-  app.post('/api/auth/logout-all', requireAuth, (req: AuthedRequest, res) => {
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.user!.id);
-    logSecurityEvent(db, req.user!.id, 'logout_all', getClientIp(req), 'Signed out from all devices');
+  app.post('/api/auth/logout-all', requireAuth, async (req: AuthedRequest, res) => {
+    await db.run('DELETE FROM sessions WHERE user_id = ?', req.user!.id);
+    await logSecurityEvent(db, req.user!.id, 'logout_all', getClientIp(req), 'Signed out from all devices');
     clearSessionCookie(res);
     res.json({ ok: true });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ user: sanitizeUser(req.user!), sessionId: req.sessionId });
+    res.json({ user: sanitizeUser(req.user!), sessionId: req.sessionId, persistence: getPersistenceMeta() });
   });
 
-  app.get('/api/auth/sessions', requireAuth, (req: AuthedRequest, res) => {
-    const rows = db
-      .prepare('SELECT id, user_agent, ip, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? ORDER BY last_seen_at DESC')
-      .all(req.user!.id) as Array<Record<string, unknown>>;
+  app.get('/api/auth/sessions', requireAuth, async (req: AuthedRequest, res) => {
+    const rows = await db.all<Record<string, unknown>>(
+      'SELECT id, user_agent, ip, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? ORDER BY last_seen_at DESC',
+      req.user!.id,
+    );
     res.json({
       sessions: rows.map((r) => ({
         id: r.id,
@@ -413,21 +430,22 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     });
   });
 
-  app.delete('/api/auth/sessions/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/auth/sessions/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    db.prepare('DELETE FROM sessions WHERE id = ? AND user_id = ?').run(id, req.user!.id);
+    await db.run('DELETE FROM sessions WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (id === req.sessionId) clearSessionCookie(res);
     res.json({ ok: true });
   });
 
-  app.get('/api/auth/security-events', requireAuth, (req: AuthedRequest, res) => {
-    const events = db
-      .prepare('SELECT id, event_type, ip, details, created_at FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
-      .all(req.user!.id);
+  app.get('/api/auth/security-events', requireAuth, async (req: AuthedRequest, res) => {
+    const events = await db.all(
+      'SELECT id, event_type, ip, details, created_at FROM security_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 30',
+      req.user!.id,
+    );
     res.json({ events });
   });
 
-  app.post('/api/auth/change-password', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       currentPassword: z.string().min(1),
       newPassword: z.string().min(8).max(128),
@@ -447,31 +465,31 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       return;
     }
     const { hash, salt } = hashPassword(parsed.data.newPassword);
-    db.prepare('UPDATE users SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?').run(
+    await db.run(
+      'UPDATE users SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?',
       hash,
       salt,
       new Date().toISOString(),
       req.user!.id,
     );
-    // Revoke all other sessions
-    db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(req.user!.id, req.sessionId!);
-    logSecurityEvent(db, req.user!.id, 'password_changed', getClientIp(req), 'Password updated; other sessions revoked');
+    await db.run('DELETE FROM sessions WHERE user_id = ? AND id != ?', req.user!.id, req.sessionId!);
+    await logSecurityEvent(db, req.user!.id, 'password_changed', getClientIp(req), 'Password updated; other sessions revoked');
     res.json({ ok: true });
   });
 
-  app.delete('/api/auth/account', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/auth/account', requireAuth, async (req: AuthedRequest, res) => {
     const password = String(req.body?.password || '');
     if (!verifyPassword(password, req.user!.password_hash, req.user!.password_salt)) {
       res.status(401).json({ error: 'Password confirmation failed.' });
       return;
     }
-    db.prepare('DELETE FROM users WHERE id = ?').run(req.user!.id);
+    await db.run('DELETE FROM users WHERE id = ?', req.user!.id);
     clearSessionCookie(res);
     res.json({ ok: true });
   });
 
   // ---------------- PROFILE & PREFERENCES ----------------
-  app.patch('/api/profile', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/profile', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(80).optional(),
       collegeName: z.string().trim().max(120).optional(),
@@ -490,35 +508,34 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
     const d = parsed.data;
     const u = req.user!;
-    db.prepare(`
-      UPDATE users SET
+    await db.run(
+      `UPDATE users SET
         name = ?, college_name = ?, currency = ?, monthly_start_day = ?,
         theme = ?, accent = ?, font_size = ?,
         monthly_expense_budget_cents = ?, monthly_savings_target_cents = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
+      WHERE id = ?`,
       d.name ?? u.name,
       d.collegeName ?? u.college_name,
       d.currency ?? u.currency,
-      d.monthlyStartDay ?? u.monthly_start_day,
+      d.monthlyStartDay ?? Number(u.monthly_start_day),
       d.theme ?? u.theme,
       d.accent ?? u.accent,
       d.fontSize ?? u.font_size,
-      d.monthlyExpenseBudgetCents ?? u.monthly_expense_budget_cents,
-      d.monthlySavingsTargetCents ?? u.monthly_savings_target_cents,
+      d.monthlyExpenseBudgetCents ?? Number(u.monthly_expense_budget_cents || 0),
+      d.monthlySavingsTargetCents ?? Number(u.monthly_savings_target_cents || 0),
       new Date().toISOString(),
       u.id,
     );
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id) as unknown as UserRow;
+    const updated = (await db.get<UserRow>('SELECT * FROM users WHERE id = ?', u.id))!;
     res.json({ user: sanitizeUser(updated) });
   });
 
   // ---------------- ACCOUNTS ----------------
-  app.get('/api/accounts', requireAuth, (req: AuthedRequest, res) => {
-    res.json(getAccountsWithBalances(req.user!.id));
+  app.get('/api/accounts', requireAuth, async (req: AuthedRequest, res) => {
+    res.json(await getAccountsWithBalances(req.user!.id));
   });
 
-  app.post('/api/accounts', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/accounts', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().trim().min(1).max(60),
       type: z.enum(['bank', 'cash', 'upi', 'wallet']),
@@ -536,13 +553,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     const d = parsed.data;
     const id = createId('acc');
     if (d.isDefault) {
-      db.prepare('UPDATE accounts SET is_default = 0 WHERE user_id = ?').run(req.user!.id);
+      await db.run('UPDATE accounts SET is_default = 0 WHERE user_id = ?', req.user!.id);
     }
-    const countRow = db.prepare('SELECT COUNT(*) as c FROM accounts WHERE user_id = ?').get(req.user!.id) as { c: number };
-    db.prepare(`
-      INSERT INTO accounts (id, user_id, name, type, bank_name, account_last4, opening_balance_cents, is_default, color, sort_order, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    const countRow = await db.get<{ c: number | string }>('SELECT COUNT(*) as c FROM accounts WHERE user_id = ?', req.user!.id);
+    await db.run(
+      `INSERT INTO accounts (id, user_id, name, type, bank_name, account_last4, opening_balance_cents, is_default, color, sort_order, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       req.user!.id,
       d.name,
@@ -552,17 +568,15 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       d.openingBalanceCents,
       d.isDefault ? 1 : 0,
       d.color,
-      countRow.c,
+      Number(countRow?.c || 0),
       new Date().toISOString(),
     );
-    res.status(201).json(getAccountsWithBalances(req.user!.id));
+    res.status(201).json(await getAccountsWithBalances(req.user!.id));
   });
 
-  app.patch('/api/accounts/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/accounts/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const existing = db.prepare('SELECT * FROM accounts WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | Record<string, unknown>
-      | undefined;
+    const existing = await db.get<Record<string, unknown>>('SELECT * FROM accounts WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!existing) {
       res.status(404).json({ error: 'Account not found.' });
       return;
@@ -583,14 +597,13 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
     const d = parsed.data;
     if (d.isDefault) {
-      db.prepare('UPDATE accounts SET is_default = 0 WHERE user_id = ?').run(req.user!.id);
+      await db.run('UPDATE accounts SET is_default = 0 WHERE user_id = ?', req.user!.id);
     }
-    db.prepare(`
-      UPDATE accounts SET
+    await db.run(
+      `UPDATE accounts SET
         name = ?, bank_name = ?, account_last4 = ?, opening_balance_cents = ?,
         is_default = ?, is_archived = ?, color = ?
-      WHERE id = ? AND user_id = ?
-    `).run(
+       WHERE id = ? AND user_id = ?`,
       d.name ?? String(existing.name),
       d.bankName ?? String(existing.bank_name || ''),
       d.accountLast4 !== undefined ? d.accountLast4.replace(/\D/g, '').slice(-4) : String(existing.account_last4 || ''),
@@ -601,42 +614,41 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       id,
       req.user!.id,
     );
-    res.json(getAccountsWithBalances(req.user!.id));
+    res.json(await getAccountsWithBalances(req.user!.id));
   });
 
-  app.delete('/api/accounts/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/accounts/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const used = db
-      .prepare('SELECT COUNT(*) as c FROM transactions WHERE user_id = ? AND (account_id = ? OR to_account_id = ?)')
-      .get(req.user!.id, id, id) as { c: number };
-    if (used.c > 0) {
-      res.status(409).json({
-        error: 'This account has existing transactions. Archive it instead to preserve your history.',
-      });
+    const used = await db.get<{ c: number | string }>(
+      'SELECT COUNT(*) as c FROM transactions WHERE user_id = ? AND (account_id = ? OR to_account_id = ?)',
+      req.user!.id,
+      id,
+      id,
+    );
+    if (Number(used?.c || 0) > 0) {
+      res.status(409).json({ error: 'This account has existing transactions. Archive it instead to preserve your history.' });
       return;
     }
-    db.prepare('DELETE FROM accounts WHERE id = ? AND user_id = ?').run(id, req.user!.id);
-    res.json(getAccountsWithBalances(req.user!.id));
+    await db.run('DELETE FROM accounts WHERE id = ? AND user_id = ?', id, req.user!.id);
+    res.json(await getAccountsWithBalances(req.user!.id));
   });
 
   // ---------------- CASHBOOKS ----------------
-  function getCashbooksWithStats(userId: string, typeFilter?: string) {
-    const rows = (
-      typeFilter
-        ? db
-            .prepare('SELECT * FROM cashbooks WHERE user_id = ? AND type = ? ORDER BY created_at ASC')
-            .all(userId, typeFilter)
-        : db.prepare('SELECT * FROM cashbooks WHERE user_id = ? ORDER BY CASE type WHEN \'personal\' THEN 0 ELSE 1 END, created_at ASC').all(userId)
-    ) as Array<Record<string, unknown>>;
+  async function getCashbooksWithStats(userId: string, typeFilter?: string) {
+    const rows = typeFilter
+      ? await db.all<Record<string, unknown>>('SELECT * FROM cashbooks WHERE user_id = ? AND type = ? ORDER BY created_at ASC', userId, typeFilter)
+      : await db.all<Record<string, unknown>>(
+          "SELECT * FROM cashbooks WHERE user_id = ? ORDER BY CASE type WHEN 'personal' THEN 0 ELSE 1 END, created_at ASC",
+          userId,
+        );
 
-    const agg = db
-      .prepare(`
-        SELECT cashbook_id, type, SUM(amount_cents) as total, COUNT(*) as cnt
-        FROM transactions
-        WHERE user_id = ? AND type IN ('income', 'expense')
-        GROUP BY cashbook_id, type
-      `)
-      .all(userId) as Array<{ cashbook_id: string; type: string; total: number; cnt: number }>;
+    const agg = await db.all<{ cashbook_id: string; type: string; total: number | string; cnt: number | string }>(
+      `SELECT cashbook_id, type, SUM(amount_cents) as total, COUNT(*) as cnt
+       FROM transactions
+       WHERE user_id = ? AND type IN ('income', 'expense')
+       GROUP BY cashbook_id, type`,
+      userId,
+    );
 
     const map = new Map<string, { income: number; expense: number; count: number }>();
     for (const r of agg) {
@@ -663,9 +675,9 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         description: String(cb.description || ''),
         budgetCents: Number(cb.budget_cents || 0),
         targetCents: Number(cb.target_cents || 0),
-        includeInPersonal: Boolean(cb.include_in_personal),
+        includeInPersonal: Boolean(Number(cb.include_in_personal || 0)),
         members,
-        isArchived: Boolean(cb.is_archived),
+        isArchived: Boolean(Number(cb.is_archived || 0)),
         incomeCents: st.income,
         expenseCents: st.expense,
         balanceCents: st.income - st.expense,
@@ -675,14 +687,15 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     });
   }
 
-  app.get('/api/cashbooks', requireAuth, (req: AuthedRequest, res) => {
-    const type = typeof req.query.type === 'string' && ['personal', 'project', 'team', 'business'].includes(req.query.type)
-      ? req.query.type
-      : undefined;
-    res.json({ cashbooks: getCashbooksWithStats(req.user!.id, type) });
+  app.get('/api/cashbooks', requireAuth, async (req: AuthedRequest, res) => {
+    const type =
+      typeof req.query.type === 'string' && ['personal', 'project', 'team', 'business'].includes(req.query.type)
+        ? req.query.type
+        : undefined;
+    res.json({ cashbooks: await getCashbooksWithStats(req.user!.id, type) });
   });
 
-  app.post('/api/cashbooks', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/cashbooks', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(80),
       type: z.enum(['project', 'team', 'business']),
@@ -699,10 +712,9 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
     const d = parsed.data;
     const id = createId('cb');
-    db.prepare(`
-      INSERT INTO cashbooks (id, user_id, name, type, description, budget_cents, target_cents, include_in_personal, members_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+    await db.run(
+      `INSERT INTO cashbooks (id, user_id, name, type, description, budget_cents, target_cents, include_in_personal, members_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       req.user!.id,
       d.name,
@@ -714,14 +726,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       JSON.stringify(d.members),
       new Date().toISOString(),
     );
-    res.status(201).json({ id, cashbooks: getCashbooksWithStats(req.user!.id) });
+    res.status(201).json({ id, cashbooks: await getCashbooksWithStats(req.user!.id) });
   });
 
-  app.patch('/api/cashbooks/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/cashbooks/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const existing = db.prepare('SELECT * FROM cashbooks WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | Record<string, unknown>
-      | undefined;
+    const existing = await db.get<Record<string, unknown>>('SELECT * FROM cashbooks WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!existing) {
       res.status(404).json({ error: 'Cashbook not found.' });
       return;
@@ -741,12 +751,11 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       return;
     }
     const d = parsed.data;
-    db.prepare(`
-      UPDATE cashbooks SET
+    await db.run(
+      `UPDATE cashbooks SET
         name = ?, description = ?, budget_cents = ?, target_cents = ?,
         include_in_personal = ?, members_json = ?, is_archived = ?
-      WHERE id = ? AND user_id = ?
-    `).run(
+       WHERE id = ? AND user_id = ?`,
       d.name ?? String(existing.name),
       d.description ?? String(existing.description || ''),
       d.budgetCents ?? Number(existing.budget_cents || 0),
@@ -757,14 +766,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       id,
       req.user!.id,
     );
-    res.json({ cashbooks: getCashbooksWithStats(req.user!.id) });
+    res.json({ cashbooks: await getCashbooksWithStats(req.user!.id) });
   });
 
-  app.delete('/api/cashbooks/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/cashbooks/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const cb = db.prepare('SELECT type FROM cashbooks WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | { type: string }
-      | undefined;
+    const cb = await db.get<{ type: string }>('SELECT type FROM cashbooks WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!cb) {
       res.status(404).json({ error: 'Cashbook not found.' });
       return;
@@ -773,15 +780,16 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       res.status(400).json({ error: 'Your default Personal Ledger cannot be deleted.' });
       return;
     }
-    db.prepare('DELETE FROM cashbooks WHERE id = ? AND user_id = ?').run(id, req.user!.id);
-    res.json({ cashbooks: getCashbooksWithStats(req.user!.id) });
+    await db.run('DELETE FROM cashbooks WHERE id = ? AND user_id = ?', id, req.user!.id);
+    res.json({ cashbooks: await getCashbooksWithStats(req.user!.id) });
   });
 
   // ---------------- CATEGORIES ----------------
-  app.get('/api/categories', requireAuth, (req: AuthedRequest, res) => {
-    const categories = db
-      .prepare('SELECT id, type, name, icon, color, is_system, sort_order FROM categories WHERE user_id = ? ORDER BY type, sort_order, name')
-      .all(req.user!.id) as Array<Record<string, unknown>>;
+  app.get('/api/categories', requireAuth, async (req: AuthedRequest, res) => {
+    const categories = await db.all<Record<string, unknown>>(
+      'SELECT id, type, name, icon, color, is_system, sort_order FROM categories WHERE user_id = ? ORDER BY type, sort_order, name',
+      req.user!.id,
+    );
     res.json({
       categories: categories.map((c) => ({
         id: String(c.id),
@@ -789,13 +797,13 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         name: String(c.name),
         icon: String(c.icon),
         color: String(c.color),
-        isSystem: Boolean(c.is_system),
+        isSystem: Boolean(Number(c.is_system || 0)),
         sortOrder: Number(c.sort_order),
       })),
     });
   });
 
-  app.post('/api/categories', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/categories', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       type: z.enum(['income', 'expense']),
       name: z.string().trim().min(1).max(40),
@@ -807,35 +815,42 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid category.' });
       return;
     }
-    const exists = db
-      .prepare('SELECT id FROM categories WHERE user_id = ? AND type = ? AND lower(name) = lower(?)')
-      .get(req.user!.id, parsed.data.type, parsed.data.name);
+    const exists = await db.get(
+      'SELECT id FROM categories WHERE user_id = ? AND type = ? AND LOWER(name) = LOWER(?)',
+      req.user!.id,
+      parsed.data.type,
+      parsed.data.name,
+    );
     if (exists) {
       res.status(409).json({ error: 'Category already exists.' });
       return;
     }
     const id = createId('cat');
-    db.prepare(`
-      INSERT INTO categories (id, user_id, type, name, icon, color, is_system, sort_order)
-      VALUES (?, ?, ?, ?, ?, ?, 0, 99)
-    `).run(id, req.user!.id, parsed.data.type, parsed.data.name, parsed.data.icon, parsed.data.color);
+    await db.run(
+      `INSERT INTO categories (id, user_id, type, name, icon, color, is_system, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 99)`,
+      id,
+      req.user!.id,
+      parsed.data.type,
+      parsed.data.name,
+      parsed.data.icon,
+      parsed.data.color,
+    );
     res.status(201).json({ id, name: parsed.data.name, type: parsed.data.type, color: parsed.data.color, icon: parsed.data.icon, isSystem: false });
   });
 
-  app.delete('/api/categories/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/categories/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const cat = db.prepare('SELECT is_system FROM categories WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | { is_system: number }
-      | undefined;
+    const cat = await db.get<{ is_system: number }>('SELECT is_system FROM categories WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!cat) {
       res.status(404).json({ error: 'Category not found.' });
       return;
     }
-    if (cat.is_system) {
+    if (Number(cat.is_system || 0)) {
       res.status(400).json({ error: 'Default categories cannot be deleted.' });
       return;
     }
-    db.prepare('DELETE FROM categories WHERE id = ? AND user_id = ?').run(id, req.user!.id);
+    await db.run('DELETE FROM categories WHERE id = ? AND user_id = ?', id, req.user!.id);
     res.json({ ok: true });
   });
 
@@ -869,8 +884,8 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       params.push(query.endDate);
     }
     if (typeof query.search === 'string' && query.search.trim()) {
-      const q = `%${query.search.trim()}%`;
-      clauses.push('(t.title LIKE ? OR t.note LIKE ? OR t.category_name LIKE ? OR t.member_name LIKE ?)');
+      const q = `%${query.search.trim().toLowerCase()}%`;
+      clauses.push('(LOWER(t.title) LIKE ? OR LOWER(t.note) LIKE ? OR LOWER(t.category_name) LIKE ? OR LOWER(t.member_name) LIKE ?)');
       params.push(q, q, q, q);
     }
     return { where: clauses.join(' AND '), params };
@@ -897,69 +912,68 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       txDate: String(r.tx_date),
       txTime: String(r.tx_time || '12:00'),
       memberName: String(r.member_name || ''),
-      affectsBalance: Boolean(r.affects_balance),
+      affectsBalance: Boolean(Number(r.affects_balance ?? 1)),
       createdAt: String(r.created_at),
     };
   }
 
-  app.get('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/transactions', requireAuth, async (req: AuthedRequest, res) => {
     const { where, params } = buildTxQuery(req.user!.id, req.query as Record<string, unknown>);
     const limit = Math.min(1000, Math.max(1, Number(req.query.limit || 250)));
     const offset = Math.max(0, Number(req.query.offset || 0));
 
-    const rows = db
-      .prepare(`
-        SELECT t.*,
-          a.name as account_name, a.type as account_type,
-          ta.name as to_account_name,
-          cb.name as cashbook_name, cb.type as cashbook_type,
-          c.color as category_color
-        FROM transactions t
-        LEFT JOIN accounts a ON a.id = t.account_id
-        LEFT JOIN accounts ta ON ta.id = t.to_account_id
-        LEFT JOIN cashbooks cb ON cb.id = t.cashbook_id
-        LEFT JOIN categories c ON c.id = t.category_id
-        WHERE ${where}
-        ORDER BY t.tx_date DESC, t.tx_time DESC, t.created_at DESC
-        LIMIT ? OFFSET ?
-      `)
-      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+    const rows = await db.all<Record<string, unknown>>(
+      `SELECT t.*,
+         a.name as account_name, a.type as account_type,
+         ta.name as to_account_name,
+         cb.name as cashbook_name, cb.type as cashbook_type,
+         c.color as category_color
+       FROM transactions t
+       LEFT JOIN accounts a ON a.id = t.account_id
+       LEFT JOIN accounts ta ON ta.id = t.to_account_id
+       LEFT JOIN cashbooks cb ON cb.id = t.cashbook_id
+       LEFT JOIN categories c ON c.id = t.category_id
+       WHERE ${where}
+       ORDER BY t.tx_date DESC, t.tx_time DESC, t.created_at DESC
+       LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      offset,
+    );
 
-    const summary = db
-      .prepare(`
-        SELECT
-          COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END), 0) as income_cents,
-          COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END), 0) as expense_cents,
-          COUNT(*) as count
-        FROM transactions t
-        WHERE ${where}
-      `)
-      .get(...params) as { income_cents: number; expense_cents: number; count: number };
+    const summary = await db.get<{ income_cents: number | string; expense_cents: number | string; count: number | string }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END), 0) as income_cents,
+         COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END), 0) as expense_cents,
+         COUNT(*) as count
+       FROM transactions t
+       WHERE ${where}`,
+      ...params,
+    );
 
     res.json({
       transactions: rows.map(mapTxRow),
       summary: {
-        incomeCents: Number(summary.income_cents || 0),
-        expenseCents: Number(summary.expense_cents || 0),
-        netCents: Number(summary.income_cents || 0) - Number(summary.expense_cents || 0),
-        count: Number(summary.count || 0),
+        incomeCents: Number(summary?.income_cents || 0),
+        expenseCents: Number(summary?.expense_cents || 0),
+        netCents: Number(summary?.income_cents || 0) - Number(summary?.expense_cents || 0),
+        count: Number(summary?.count || 0),
       },
     });
   });
 
-  app.get('/api/transactions/export.csv', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/transactions/export.csv', requireAuth, async (req: AuthedRequest, res) => {
     const { where, params } = buildTxQuery(req.user!.id, req.query as Record<string, unknown>);
-    const rows = db
-      .prepare(`
-        SELECT t.*, a.name as account_name, ta.name as to_account_name, cb.name as cashbook_name
-        FROM transactions t
-        LEFT JOIN accounts a ON a.id = t.account_id
-        LEFT JOIN accounts ta ON ta.id = t.to_account_id
-        LEFT JOIN cashbooks cb ON cb.id = t.cashbook_id
-        WHERE ${where}
-        ORDER BY t.tx_date ASC, t.tx_time ASC
-      `)
-      .all(...params) as Array<Record<string, unknown>>;
+    const rows = await db.all<Record<string, unknown>>(
+      `SELECT t.*, a.name as account_name, ta.name as to_account_name, cb.name as cashbook_name
+       FROM transactions t
+       LEFT JOIN accounts a ON a.id = t.account_id
+       LEFT JOIN accounts ta ON ta.id = t.to_account_id
+       LEFT JOIN cashbooks cb ON cb.id = t.cashbook_id
+       WHERE ${where}
+       ORDER BY t.tx_date ASC, t.tx_time ASC`,
+      ...params,
+    );
 
     const header = ['Date', 'Time', 'Type', 'Title', 'Category', 'Amount', 'Currency', 'Source Account', 'To Account', 'Cashbook', 'Member', 'Note'];
     const lines = [header.map(csvEscape).join(',')];
@@ -1004,19 +1018,19 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     affectsBalance: z.boolean().optional().default(true),
   });
 
-  app.post('/api/transactions', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/transactions', requireAuth, async (req: AuthedRequest, res) => {
     const parsed = txSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transaction data.' });
       return;
     }
     const d = parsed.data;
-    const cb = db.prepare('SELECT id FROM cashbooks WHERE id = ? AND user_id = ?').get(d.cashbookId, req.user!.id);
+    const cb = await db.get('SELECT id FROM cashbooks WHERE id = ? AND user_id = ?', d.cashbookId, req.user!.id);
     if (!cb) {
       res.status(400).json({ error: 'Selected cashbook does not exist.' });
       return;
     }
-    const acc = db.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?').get(d.accountId, req.user!.id);
+    const acc = await db.get('SELECT id FROM accounts WHERE id = ? AND user_id = ?', d.accountId, req.user!.id);
     if (!acc) {
       res.status(400).json({ error: 'Selected account does not exist.' });
       return;
@@ -1027,7 +1041,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         res.status(400).json({ error: 'Select a different destination account for a transfer.' });
         return;
       }
-      const toAcc = db.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?').get(d.toAccountId, req.user!.id);
+      const toAcc = await db.get('SELECT id FROM accounts WHERE id = ? AND user_id = ?', d.toAccountId, req.user!.id);
       if (!toAcc) {
         res.status(400).json({ error: 'Destination account does not exist.' });
         return;
@@ -1038,9 +1052,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     let categoryId: string | null = null;
     let categoryName = d.type === 'transfer' ? 'Transfer' : d.categoryName || 'Others';
     if (d.type !== 'transfer' && d.categoryId) {
-      const cat = db
-        .prepare('SELECT id, name FROM categories WHERE id = ? AND user_id = ?')
-        .get(d.categoryId, req.user!.id) as { id: string; name: string } | undefined;
+      const cat = await db.get<{ id: string; name: string }>('SELECT id, name FROM categories WHERE id = ? AND user_id = ?', d.categoryId, req.user!.id);
       if (cat) {
         categoryId = cat.id;
         categoryName = cat.name;
@@ -1049,13 +1061,11 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
 
     const id = createId('tx');
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO transactions (
+    await db.run(
+      `INSERT INTO transactions (
         id, user_id, cashbook_id, type, amount_cents, account_id, to_account_id,
         category_id, category_name, title, note, tx_date, tx_time, member_name, affects_balance, created_at, updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       req.user!.id,
       d.cashbookId,
@@ -1075,14 +1085,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       now,
     );
 
-    res.status(201).json({ id, accounts: getAccountsWithBalances(req.user!.id) });
+    res.status(201).json({ id, accounts: await getAccountsWithBalances(req.user!.id) });
   });
 
-  app.patch('/api/transactions/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/transactions/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const existing = db.prepare('SELECT * FROM transactions WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | Record<string, unknown>
-      | undefined;
+    const existing = await db.get<Record<string, unknown>>('SELECT * FROM transactions WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!existing) {
       res.status(404).json({ error: 'Transaction not found.' });
       return;
@@ -1095,13 +1103,13 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     const d = parsed.data;
     const type = d.type ?? String(existing.type);
     const accountId = d.accountId ?? String(existing.account_id);
-    const acc = db.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?').get(accountId, req.user!.id);
+    const acc = await db.get('SELECT id FROM accounts WHERE id = ? AND user_id = ?', accountId, req.user!.id);
     if (!acc) {
       res.status(400).json({ error: 'Account not found.' });
       return;
     }
     const cashbookId = d.cashbookId ?? String(existing.cashbook_id);
-    const cb = db.prepare('SELECT id FROM cashbooks WHERE id = ? AND user_id = ?').get(cashbookId, req.user!.id);
+    const cb = await db.get('SELECT id FROM cashbooks WHERE id = ? AND user_id = ?', cashbookId, req.user!.id);
     if (!cb) {
       res.status(400).json({ error: 'Cashbook not found.' });
       return;
@@ -1109,9 +1117,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     let categoryId = d.categoryId !== undefined ? d.categoryId : (existing.category_id as string | null);
     let categoryName = d.categoryName ?? String(existing.category_name || 'Others');
     if (type !== 'transfer' && d.categoryId) {
-      const cat = db.prepare('SELECT id, name FROM categories WHERE id = ? AND user_id = ?').get(d.categoryId, req.user!.id) as
-        | { id: string; name: string }
-        | undefined;
+      const cat = await db.get<{ id: string; name: string }>('SELECT id, name FROM categories WHERE id = ? AND user_id = ?', d.categoryId, req.user!.id);
       if (cat) {
         categoryId = cat.id;
         categoryName = cat.name;
@@ -1122,13 +1128,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       categoryName = 'Transfer';
     }
 
-    db.prepare(`
-      UPDATE transactions SET
+    await db.run(
+      `UPDATE transactions SET
         cashbook_id = ?, type = ?, amount_cents = ?, account_id = ?, to_account_id = ?,
         category_id = ?, category_name = ?, title = ?, note = ?, tx_date = ?, tx_time = ?,
         member_name = ?, affects_balance = ?, updated_at = ?
-      WHERE id = ? AND user_id = ?
-    `).run(
+       WHERE id = ? AND user_id = ?`,
       cashbookId,
       type,
       d.amountCents ?? Number(existing.amount_cents),
@@ -1146,182 +1151,186 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       id,
       req.user!.id,
     );
-    res.json({ ok: true, accounts: getAccountsWithBalances(req.user!.id) });
+    res.json({ ok: true, accounts: await getAccountsWithBalances(req.user!.id) });
   });
 
-  app.delete('/api/transactions/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/transactions/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    db.prepare('DELETE FROM transactions WHERE id = ? AND user_id = ?').run(id, req.user!.id);
-    res.json({ ok: true, accounts: getAccountsWithBalances(req.user!.id) });
+    await db.run('DELETE FROM transactions WHERE id = ? AND user_id = ?', id, req.user!.id);
+    res.json({ ok: true, accounts: await getAccountsWithBalances(req.user!.id) });
   });
 
-  // ---------------- DASHBOARD ----------------
-  app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
+  // ---------------- DASHBOARD + SMART STUDENT INSIGHTS ----------------
+  app.get('/api/dashboard', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const cycleOffset = Number(req.query.cycleOffset || 0);
     const safeOffset = Number.isFinite(cycleOffset) ? Math.max(-36, Math.min(12, Math.trunc(cycleOffset))) : 0;
-    const cycle = getCycleForDate(todayIso(), user.monthly_start_day, safeOffset);
-    const accountData = getAccountsWithBalances(user.id);
+    const cycle = getCycleForDate(todayIso(), Number(user.monthly_start_day || 1), safeOffset);
+    const accountData = await getAccountsWithBalances(user.id);
 
-    // Transactions in active cycle (personal OR include_in_personal cashbooks)
-    const cycleTotals = db
-      .prepare(`
-        SELECT
-          COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END), 0) as income_cents,
-          COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END), 0) as expense_cents,
-          COUNT(*) as tx_count
-        FROM transactions t
-        JOIN cashbooks cb ON cb.id = t.cashbook_id
-        WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.tx_date BETWEEN ? AND ?
-      `)
-      .get(user.id, cycle.startDate, cycle.endDate) as {
-      income_cents: number;
-      expense_cents: number;
-      tx_count: number;
-    };
+    const cycleTotals = await db.get<{ income_cents: number | string; expense_cents: number | string; tx_count: number | string }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END), 0) as income_cents,
+         COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END), 0) as expense_cents,
+         COUNT(*) as tx_count
+       FROM transactions t
+       JOIN cashbooks cb ON cb.id = t.cashbook_id
+       WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.tx_date BETWEEN ? AND ?`,
+      user.id,
+      cycle.startDate,
+      cycle.endDate,
+    );
 
-    const incomeCents = Number(cycleTotals.income_cents || 0);
-    const expenseCents = Number(cycleTotals.expense_cents || 0);
+    const incomeCents = Number(cycleTotals?.income_cents || 0);
+    const expenseCents = Number(cycleTotals?.expense_cents || 0);
     const cycleNetCents = incomeCents - expenseCents;
     const savingsRate = incomeCents > 0 ? Math.round(((incomeCents - expenseCents) / incomeCents) * 100) : 0;
 
-    // Safe to spend per day based on monthly budget (or income minus savings target)
+    const monthlyBudgetCents = Number(user.monthly_expense_budget_cents || 0);
+    const monthlySavingsTargetCents = Number(user.monthly_savings_target_cents || 0);
+
     const effectiveBudgetCents =
-      user.monthly_expense_budget_cents > 0
-        ? user.monthly_expense_budget_cents
-        : Math.max(0, incomeCents - user.monthly_savings_target_cents);
+      monthlyBudgetCents > 0 ? monthlyBudgetCents : Math.max(0, incomeCents - monthlySavingsTargetCents);
     const budgetRemainingCents = effectiveBudgetCents - expenseCents;
     const safeToSpendPerDayCents =
       cycle.daysRemaining > 0 ? Math.max(0, Math.floor(budgetRemainingCents / cycle.daysRemaining)) : 0;
 
-    // Expense breakdown by category
-    const expenseBreakdown = db
-      .prepare(`
-        SELECT t.category_id, t.category_name, COALESCE(c.color, '#64748B') as color, SUM(t.amount_cents) as total, COUNT(*) as count
-        FROM transactions t
-        JOIN cashbooks cb ON cb.id = t.cashbook_id
-        LEFT JOIN categories c ON c.id = t.category_id
-        WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.type = 'expense' AND t.tx_date BETWEEN ? AND ?
-        GROUP BY t.category_name
-        ORDER BY total DESC
-      `)
-      .all(user.id, cycle.startDate, cycle.endDate) as Array<{
+    const expenseBreakdown = await db.all<{
       category_id: string | null;
       category_name: string;
       color: string;
-      total: number;
-      count: number;
-    }>;
+      total: number | string;
+      count: number | string;
+    }>(
+      `SELECT MAX(t.category_id) as category_id, t.category_name, COALESCE(MAX(c.color), '#64748B') as color,
+              SUM(t.amount_cents) as total, COUNT(*) as count
+       FROM transactions t
+       JOIN cashbooks cb ON cb.id = t.cashbook_id
+       LEFT JOIN categories c ON c.id = t.category_id
+       WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.type = 'expense' AND t.tx_date BETWEEN ? AND ?
+       GROUP BY t.category_name
+       ORDER BY total DESC`,
+      user.id,
+      cycle.startDate,
+      cycle.endDate,
+    );
 
-    // Income breakdown by category
-    const incomeBreakdown = db
-      .prepare(`
-        SELECT t.category_id, t.category_name, COALESCE(c.color, '#1B5E48') as color, SUM(t.amount_cents) as total, COUNT(*) as count
-        FROM transactions t
-        JOIN cashbooks cb ON cb.id = t.cashbook_id
-        LEFT JOIN categories c ON c.id = t.category_id
-        WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.type = 'income' AND t.tx_date BETWEEN ? AND ?
-        GROUP BY t.category_name
-        ORDER BY total DESC
-      `)
-      .all(user.id, cycle.startDate, cycle.endDate) as Array<{
+    const incomeBreakdown = await db.all<{
       category_id: string | null;
       category_name: string;
       color: string;
-      total: number;
-      count: number;
-    }>;
+      total: number | string;
+      count: number | string;
+    }>(
+      `SELECT MAX(t.category_id) as category_id, t.category_name, COALESCE(MAX(c.color), '#1B5E48') as color,
+              SUM(t.amount_cents) as total, COUNT(*) as count
+       FROM transactions t
+       JOIN cashbooks cb ON cb.id = t.cashbook_id
+       LEFT JOIN categories c ON c.id = t.category_id
+       WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.type = 'income' AND t.tx_date BETWEEN ? AND ?
+       GROUP BY t.category_name
+       ORDER BY total DESC`,
+      user.id,
+      cycle.startDate,
+      cycle.endDate,
+    );
 
-    // Daily cashflow series for the active cycle
-    const dailyRows = db
-      .prepare(`
-        SELECT t.tx_date,
-          SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END) as income_cents,
-          SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END) as expense_cents
-        FROM transactions t
-        JOIN cashbooks cb ON cb.id = t.cashbook_id
-        WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.tx_date BETWEEN ? AND ?
-        GROUP BY t.tx_date
-        ORDER BY t.tx_date ASC
-      `)
-      .all(user.id, cycle.startDate, cycle.endDate) as Array<{
-      tx_date: string;
-      income_cents: number;
-      expense_cents: number;
-    }>;
+    const dailyRows = await db.all<{ tx_date: string; income_cents: number | string; expense_cents: number | string }>(
+      `SELECT t.tx_date,
+         SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END) as income_cents,
+         SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END) as expense_cents
+       FROM transactions t
+       JOIN cashbooks cb ON cb.id = t.cashbook_id
+       WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.tx_date BETWEEN ? AND ?
+       GROUP BY t.tx_date
+       ORDER BY t.tx_date ASC`,
+      user.id,
+      cycle.startDate,
+      cycle.endDate,
+    );
 
-    // 6-cycle trend
     const trendSeries = [];
     for (let i = 5; i >= 0; i--) {
-      const c = getCycleForDate(todayIso(), user.monthly_start_day, safeOffset - i);
-      const t = db
-        .prepare(`
-          SELECT
-            COALESCE(SUM(CASE WHEN tx.type = 'income' THEN tx.amount_cents ELSE 0 END), 0) as inc,
-            COALESCE(SUM(CASE WHEN tx.type = 'expense' THEN tx.amount_cents ELSE 0 END), 0) as exp
-          FROM transactions tx
-          JOIN cashbooks cb ON cb.id = tx.cashbook_id
-          WHERE tx.user_id = ? AND cb.include_in_personal = 1 AND tx.tx_date BETWEEN ? AND ?
-        `)
-        .get(user.id, c.startDate, c.endDate) as { inc: number; exp: number };
-      const shortLabel = c.label.split(' ')[0];
+      const c = getCycleForDate(todayIso(), Number(user.monthly_start_day || 1), safeOffset - i);
+      const t = await db.get<{ inc: number | string; exp: number | string }>(
+        `SELECT
+           COALESCE(SUM(CASE WHEN tx.type = 'income' THEN tx.amount_cents ELSE 0 END), 0) as inc,
+           COALESCE(SUM(CASE WHEN tx.type = 'expense' THEN tx.amount_cents ELSE 0 END), 0) as exp
+         FROM transactions tx
+         JOIN cashbooks cb ON cb.id = tx.cashbook_id
+         WHERE tx.user_id = ? AND cb.include_in_personal = 1 AND tx.tx_date BETWEEN ? AND ?`,
+        user.id,
+        c.startDate,
+        c.endDate,
+      );
       trendSeries.push({
         cycleKey: c.cycleKey,
-        label: shortLabel,
+        label: c.label.split(' ')[0],
         fullLabel: c.label,
-        incomeCents: Number(t.inc || 0),
-        expenseCents: Number(t.exp || 0),
-        netCents: Number(t.inc || 0) - Number(t.exp || 0),
+        incomeCents: Number(t?.inc || 0),
+        expenseCents: Number(t?.exp || 0),
+        netCents: Number(t?.inc || 0) - Number(t?.exp || 0),
       });
     }
 
-    // Category budgets progress
-    const catBudgets = db
-      .prepare(`
-        SELECT b.category_id, b.limit_cents, c.name, c.color
-        FROM category_budgets b
-        JOIN categories c ON c.id = b.category_id
-        WHERE b.user_id = ? AND b.limit_cents > 0
-      `)
-      .all(user.id) as Array<{ category_id: string; limit_cents: number; name: string; color: string }>;
+    const catBudgets = await db.all<{ category_id: string; limit_cents: number | string; name: string; color: string }>(
+      `SELECT b.category_id, b.limit_cents, c.name, c.color
+       FROM category_budgets b
+       JOIN categories c ON c.id = b.category_id
+       WHERE b.user_id = ? AND b.limit_cents > 0`,
+      user.id,
+    );
 
     const spentByCatId = new Map<string, number>();
     for (const row of expenseBreakdown) {
       if (row.category_id) spentByCatId.set(row.category_id, Number(row.total || 0));
     }
 
-    const recentRows = db
-      .prepare(`
-        SELECT t.*, a.name as account_name, a.type as account_type, ta.name as to_account_name,
-          cb.name as cashbook_name, cb.type as cashbook_type, c.color as category_color
-        FROM transactions t
-        LEFT JOIN accounts a ON a.id = t.account_id
-        LEFT JOIN accounts ta ON ta.id = t.to_account_id
-        LEFT JOIN cashbooks cb ON cb.id = t.cashbook_id
-        LEFT JOIN categories c ON c.id = t.category_id
-        WHERE t.user_id = ?
-        ORDER BY t.tx_date DESC, t.tx_time DESC, t.created_at DESC
-        LIMIT 8
-      `)
-      .all(user.id) as Array<Record<string, unknown>>;
+    const recentRows = await db.all<Record<string, unknown>>(
+      `SELECT t.*, a.name as account_name, a.type as account_type, ta.name as to_account_name,
+         cb.name as cashbook_name, cb.type as cashbook_type, c.color as category_color
+       FROM transactions t
+       LEFT JOIN accounts a ON a.id = t.account_id
+       LEFT JOIN accounts ta ON ta.id = t.to_account_id
+       LEFT JOIN cashbooks cb ON cb.id = t.cashbook_id
+       LEFT JOIN categories c ON c.id = t.category_id
+       WHERE t.user_id = ?
+       ORDER BY t.tx_date DESC, t.tx_time DESC, t.created_at DESC
+       LIMIT 8`,
+      user.id,
+    );
 
-    const goals = db
-      .prepare('SELECT id, name, target_cents, saved_cents, deadline_date, color, is_completed FROM savings_goals WHERE user_id = ? ORDER BY is_completed ASC, created_at DESC LIMIT 4')
-      .all(user.id);
+    const goals = await db.all<Record<string, unknown>>(
+      'SELECT id, name, target_cents, saved_cents, deadline_date, color, is_completed FROM savings_goals WHERE user_id = ? ORDER BY is_completed ASC, created_at DESC LIMIT 4',
+      user.id,
+    );
 
-    const splitsAgg = db
-      .prepare(`
-        SELECT
-          COALESCE(SUM(CASE WHEN direction = 'owed_to_me' AND status = 'open' THEN amount_cents ELSE 0 END), 0) as owed_to_me,
-          COALESCE(SUM(CASE WHEN direction = 'i_owe' AND status = 'open' THEN amount_cents ELSE 0 END), 0) as i_owe
-        FROM splits WHERE user_id = ?
-      `)
-      .get(user.id) as { owed_to_me: number; i_owe: number };
+    const splitsAgg = await db.get<{ owed_to_me: number | string; i_owe: number | string }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN direction = 'owed_to_me' AND status = 'open' THEN amount_cents ELSE 0 END), 0) as owed_to_me,
+         COALESCE(SUM(CASE WHEN direction = 'i_owe' AND status = 'open' THEN amount_cents ELSE 0 END), 0) as i_owe
+       FROM splits WHERE user_id = ?`,
+      user.id,
+    );
 
-    const cashbooks = getCashbooksWithStats(user.id);
+    const cashbooks = await getCashbooksWithStats(user.id);
+
+    // Smart College Student Insights
+    const avgDailySpendCents = cycle.daysElapsed > 0 ? Math.round(expenseCents / cycle.daysElapsed) : 0;
+    const projectedSpendCents = avgDailySpendCents * cycle.daysTotal;
+    const projectedMonthEndBalanceCents = accountData.totalBalanceCents - avgDailySpendCents * Math.max(0, cycle.daysRemaining);
+    const runwayDays = avgDailySpendCents > 0 ? Math.floor(accountData.totalBalanceCents / avgDailySpendCents) : null;
+    const topCategory = expenseBreakdown[0]
+      ? {
+          name: expenseBreakdown[0].category_name,
+          amountCents: Number(expenseBreakdown[0].total),
+          sharePct: expenseCents > 0 ? Math.round((Number(expenseBreakdown[0].total) / expenseCents) * 100) : 0,
+        }
+      : null;
 
     res.json({
       cycle,
+      persistence: getPersistenceMeta(),
       kpis: {
         incomeCents,
         expenseCents,
@@ -1330,11 +1339,26 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         bankTotalCents: accountData.bankTotalCents,
         cashTotalCents: accountData.cashTotalCents,
         savingsRate,
-        txCount: Number(cycleTotals.tx_count || 0),
-        monthlyExpenseBudgetCents: user.monthly_expense_budget_cents,
-        monthlySavingsTargetCents: user.monthly_savings_target_cents,
+        txCount: Number(cycleTotals?.tx_count || 0),
+        monthlyExpenseBudgetCents: monthlyBudgetCents,
+        monthlySavingsTargetCents,
         budgetRemainingCents,
         safeToSpendPerDayCents,
+      },
+      insights: {
+        avgDailySpendCents,
+        projectedSpendCents,
+        projectedMonthEndBalanceCents,
+        runwayDays,
+        topCategory,
+        healthMood:
+          monthlyBudgetCents > 0 && expenseCents > monthlyBudgetCents
+            ? 'alert'
+            : savingsRate >= 30 && incomeCents > 0
+              ? 'great'
+              : expenseCents > incomeCents && incomeCents > 0
+                ? 'caution'
+                : 'steady',
       },
       accounts: accountData.accounts,
       expenseBreakdown: expenseBreakdown.map((r) => ({
@@ -1365,57 +1389,69 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         spentCents: spentByCatId.get(b.category_id) || 0,
       })),
       recentTransactions: recentRows.map(mapTxRow),
-      goals,
+      goals: goals.map((g) => ({
+        id: String(g.id),
+        name: String(g.name),
+        target_cents: Number(g.target_cents),
+        saved_cents: Number(g.saved_cents),
+        deadline_date: String(g.deadline_date || ''),
+        color: String(g.color || '#1B5E48'),
+        is_completed: Number(g.is_completed || 0),
+      })),
       splitsSummary: {
-        owedToMeCents: Number(splitsAgg.owed_to_me || 0),
-        iOweCents: Number(splitsAgg.i_owe || 0),
+        owedToMeCents: Number(splitsAgg?.owed_to_me || 0),
+        iOweCents: Number(splitsAgg?.i_owe || 0),
       },
       cashbooks,
     });
   });
 
   // ---------------- BUDGETS ----------------
-  app.get('/api/budgets', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/budgets', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
-    const cycle = getCycleForDate(todayIso(), user.monthly_start_day, 0);
-    const categories = db
-      .prepare("SELECT id, name, color, icon FROM categories WHERE user_id = ? AND type = 'expense' ORDER BY sort_order, name")
-      .all(user.id) as Array<{ id: string; name: string; color: string; icon: string }>;
+    const cycle = getCycleForDate(todayIso(), Number(user.monthly_start_day || 1), 0);
+    const categories = await db.all<{ id: string; name: string; color: string; icon: string }>(
+      "SELECT id, name, color, icon FROM categories WHERE user_id = ? AND type = 'expense' ORDER BY sort_order, name",
+      user.id,
+    );
 
-    const limits = db
-      .prepare('SELECT category_id, limit_cents FROM category_budgets WHERE user_id = ?')
-      .all(user.id) as Array<{ category_id: string; limit_cents: number }>;
+    const limits = await db.all<{ category_id: string; limit_cents: number | string }>(
+      'SELECT category_id, limit_cents FROM category_budgets WHERE user_id = ?',
+      user.id,
+    );
     const limitMap = new Map(limits.map((l) => [l.category_id, Number(l.limit_cents)]));
 
-    const spent = db
-      .prepare(`
-        SELECT t.category_id, SUM(t.amount_cents) as total
-        FROM transactions t
-        JOIN cashbooks cb ON cb.id = t.cashbook_id
-        WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.type = 'expense' AND t.tx_date BETWEEN ? AND ?
-        GROUP BY t.category_id
-      `)
-      .all(user.id, cycle.startDate, cycle.endDate) as Array<{ category_id: string; total: number }>;
+    const spent = await db.all<{ category_id: string; total: number | string }>(
+      `SELECT t.category_id, SUM(t.amount_cents) as total
+       FROM transactions t
+       JOIN cashbooks cb ON cb.id = t.cashbook_id
+       WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.type = 'expense' AND t.tx_date BETWEEN ? AND ?
+       GROUP BY t.category_id`,
+      user.id,
+      cycle.startDate,
+      cycle.endDate,
+    );
     const spentMap = new Map(spent.map((s) => [s.category_id, Number(s.total)]));
 
-    const totals = db
-      .prepare(`
-        SELECT
-          COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END), 0) as inc,
-          COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END), 0) as exp
-        FROM transactions t
-        JOIN cashbooks cb ON cb.id = t.cashbook_id
-        WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.tx_date BETWEEN ? AND ?
-      `)
-      .get(user.id, cycle.startDate, cycle.endDate) as { inc: number; exp: number };
+    const totals = await db.get<{ inc: number | string; exp: number | string }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END), 0) as inc,
+         COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END), 0) as exp
+       FROM transactions t
+       JOIN cashbooks cb ON cb.id = t.cashbook_id
+       WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.tx_date BETWEEN ? AND ?`,
+      user.id,
+      cycle.startDate,
+      cycle.endDate,
+    );
 
     res.json({
       cycle,
-      monthlyExpenseBudgetCents: user.monthly_expense_budget_cents,
-      monthlySavingsTargetCents: user.monthly_savings_target_cents,
-      actualIncomeCents: Number(totals.inc || 0),
-      actualExpenseCents: Number(totals.exp || 0),
-      actualSavingsCents: Math.max(0, Number(totals.inc || 0) - Number(totals.exp || 0)),
+      monthlyExpenseBudgetCents: Number(user.monthly_expense_budget_cents || 0),
+      monthlySavingsTargetCents: Number(user.monthly_savings_target_cents || 0),
+      actualIncomeCents: Number(totals?.inc || 0),
+      actualExpenseCents: Number(totals?.exp || 0),
+      actualSavingsCents: Math.max(0, Number(totals?.inc || 0) - Number(totals?.exp || 0)),
       categoryBudgets: categories.map((c) => ({
         categoryId: c.id,
         name: c.name,
@@ -1426,7 +1462,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     });
   });
 
-  app.put('/api/budgets', requireAuth, (req: AuthedRequest, res) => {
+  app.put('/api/budgets', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       monthlyExpenseBudgetCents: nonNegCentsSchema.optional(),
       monthlySavingsTargetCents: nonNegCentsSchema.optional(),
@@ -1442,13 +1478,12 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
     const now = new Date().toISOString();
     if (parsed.data.monthlyExpenseBudgetCents !== undefined || parsed.data.monthlySavingsTargetCents !== undefined) {
-      db.prepare(`
-        UPDATE users SET
+      await db.run(
+        `UPDATE users SET
           monthly_expense_budget_cents = COALESCE(?, monthly_expense_budget_cents),
           monthly_savings_target_cents = COALESCE(?, monthly_savings_target_cents),
           updated_at = ?
-        WHERE id = ?
-      `).run(
+         WHERE id = ?`,
         parsed.data.monthlyExpenseBudgetCents ?? null,
         parsed.data.monthlySavingsTargetCents ?? null,
         now,
@@ -1456,28 +1491,38 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       );
     }
 
-    const upsert = db.prepare(`
-      INSERT INTO category_budgets (id, user_id, category_id, limit_cents, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (user_id, category_id) DO UPDATE SET limit_cents = excluded.limit_cents, updated_at = excluded.updated_at
-    `);
     for (const item of parsed.data.categories) {
-      const cat = db.prepare('SELECT id FROM categories WHERE id = ? AND user_id = ?').get(item.categoryId, req.user!.id);
+      const cat = await db.get('SELECT id FROM categories WHERE id = ? AND user_id = ?', item.categoryId, req.user!.id);
       if (cat) {
-        upsert.run(createId('bgt'), req.user!.id, item.categoryId, item.limitCents, now);
+        await db.run(
+          `INSERT INTO category_budgets (id, user_id, category_id, limit_cents, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (user_id, category_id) DO UPDATE SET limit_cents = EXCLUDED.limit_cents, updated_at = EXCLUDED.updated_at`,
+          createId('bgt'),
+          req.user!.id,
+          item.categoryId,
+          item.limitCents,
+          now,
+        );
       }
     }
     res.json({ ok: true });
   });
 
   // ---------------- SAVINGS GOALS ----------------
-  app.get('/api/goals', requireAuth, (req: AuthedRequest, res) => {
-    const goals = db
-      .prepare('SELECT * FROM savings_goals WHERE user_id = ? ORDER BY is_completed ASC, created_at DESC')
-      .all(req.user!.id) as Array<Record<string, unknown>>;
-    const contribs = db
-      .prepare('SELECT sc.*, a.name as account_name FROM savings_contributions sc LEFT JOIN accounts a ON a.id = sc.account_id WHERE sc.user_id = ? ORDER BY sc.tx_date DESC, sc.created_at DESC')
-      .all(req.user!.id) as Array<Record<string, unknown>>;
+  app.get('/api/goals', requireAuth, async (req: AuthedRequest, res) => {
+    const goals = await db.all<Record<string, unknown>>(
+      'SELECT * FROM savings_goals WHERE user_id = ? ORDER BY is_completed ASC, created_at DESC',
+      req.user!.id,
+    );
+    const contribs = await db.all<Record<string, unknown>>(
+      `SELECT sc.*, a.name as account_name
+       FROM savings_contributions sc
+       LEFT JOIN accounts a ON a.id = sc.account_id
+       WHERE sc.user_id = ?
+       ORDER BY sc.tx_date DESC, sc.created_at DESC`,
+      req.user!.id,
+    );
 
     res.json({
       goals: goals.map((g) => ({
@@ -1488,7 +1533,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         deadlineDate: String(g.deadline_date || ''),
         color: String(g.color || '#1B5E48'),
         note: String(g.note || ''),
-        isCompleted: Boolean(g.is_completed),
+        isCompleted: Boolean(Number(g.is_completed || 0)),
         createdAt: String(g.created_at),
         contributions: contribs
           .filter((c) => c.goal_id === g.id)
@@ -1503,7 +1548,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     });
   });
 
-  app.post('/api/goals', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/goals', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       name: z.string().trim().min(1).max(60),
       targetCents: positiveCentsSchema,
@@ -1519,18 +1564,26 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
     const d = parsed.data;
     const id = createId('gol');
-    db.prepare(`
-      INSERT INTO savings_goals (id, user_id, name, target_cents, saved_cents, deadline_date, color, note, is_completed, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, req.user!.id, d.name, d.targetCents, d.savedCents, d.deadlineDate, d.color, d.note, d.savedCents >= d.targetCents ? 1 : 0, new Date().toISOString());
+    await db.run(
+      `INSERT INTO savings_goals (id, user_id, name, target_cents, saved_cents, deadline_date, color, note, is_completed, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      req.user!.id,
+      d.name,
+      d.targetCents,
+      d.savedCents,
+      d.deadlineDate,
+      d.color,
+      d.note,
+      d.savedCents >= d.targetCents ? 1 : 0,
+      new Date().toISOString(),
+    );
     res.status(201).json({ id });
   });
 
-  app.post('/api/goals/:id/contribute', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/goals/:id/contribute', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const goal = db.prepare('SELECT * FROM savings_goals WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | Record<string, unknown>
-      | undefined;
+    const goal = await db.get<Record<string, unknown>>('SELECT * FROM savings_goals WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!goal) {
       res.status(404).json({ error: 'Savings goal not found.' });
       return;
@@ -1552,68 +1605,64 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     const newSaved = Number(goal.saved_cents) + d.amountCents;
     const isCompleted = newSaved >= Number(goal.target_cents) ? 1 : 0;
 
-    db.prepare('INSERT INTO savings_contributions (id, user_id, goal_id, account_id, amount_cents, tx_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-      createId('sc'),
-      req.user!.id,
-      id,
-      d.accountId || null,
-      d.amountCents,
-      d.txDate,
-      d.note,
-      now,
-    );
-    db.prepare('UPDATE savings_goals SET saved_cents = ?, is_completed = ? WHERE id = ? AND user_id = ?').run(
-      newSaved,
-      isCompleted,
-      id,
-      req.user!.id,
-    );
+    await db.transaction(async (tx) => {
+      await tx.run(
+        'INSERT INTO savings_contributions (id, user_id, goal_id, account_id, amount_cents, tx_date, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        createId('sc'),
+        req.user!.id,
+        id,
+        d.accountId || null,
+        d.amountCents,
+        d.txDate,
+        d.note,
+        now,
+      );
+      await tx.run('UPDATE savings_goals SET saved_cents = ?, is_completed = ? WHERE id = ? AND user_id = ?', newSaved, isCompleted, id, req.user!.id);
 
-    // Optionally add to main tracker under "Savings" income category!
-    if (d.addToTracker && d.accountId) {
-      const cb = db.prepare("SELECT id FROM cashbooks WHERE user_id = ? AND type = 'personal' LIMIT 1").get(req.user!.id) as
-        | { id: string }
-        | undefined;
-      const cat = db
-        .prepare("SELECT id, name FROM categories WHERE user_id = ? AND type = 'income' AND name = 'Savings' LIMIT 1")
-        .get(req.user!.id) as { id: string; name: string } | undefined;
-      const acc = db.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?').get(d.accountId, req.user!.id);
-      if (cb && acc) {
-        db.prepare(`
-          INSERT INTO transactions (
-            id, user_id, cashbook_id, type, amount_cents, account_id, category_id, category_name,
-            title, note, tx_date, tx_time, affects_balance, created_at, updated_at
-          ) VALUES (?, ?, ?, 'income', ?, ?, ?, ?, ?, ?, ?, '12:00', 1, ?, ?)
-        `).run(
-          createId('tx'),
+      if (d.addToTracker && d.accountId) {
+        const cb = await tx.get<{ id: string }>("SELECT id FROM cashbooks WHERE user_id = ? AND type = 'personal' LIMIT 1", req.user!.id);
+        const cat = await tx.get<{ id: string; name: string }>(
+          "SELECT id, name FROM categories WHERE user_id = ? AND type = 'income' AND name = 'Savings' LIMIT 1",
           req.user!.id,
-          cb.id,
-          d.amountCents,
-          d.accountId,
-          cat?.id || null,
-          cat?.name || 'Savings',
-          `Saved: ${String(goal.name)}`,
-          d.note || 'Added from savings goal tracker',
-          d.txDate,
-          now,
-          now,
         );
+        const acc = await tx.get('SELECT id FROM accounts WHERE id = ? AND user_id = ?', d.accountId, req.user!.id);
+        if (cb && acc) {
+          await tx.run(
+            `INSERT INTO transactions (
+              id, user_id, cashbook_id, type, amount_cents, account_id, category_id, category_name,
+              title, note, tx_date, tx_time, affects_balance, created_at, updated_at
+            ) VALUES (?, ?, ?, 'income', ?, ?, ?, ?, ?, ?, ?, '12:00', 1, ?, ?)`,
+            createId('tx'),
+            req.user!.id,
+            cb.id,
+            d.amountCents,
+            d.accountId,
+            cat?.id || null,
+            cat?.name || 'Savings',
+            `Saved: ${String(goal.name)}`,
+            d.note || 'Added from savings goal tracker',
+            d.txDate,
+            now,
+            now,
+          );
+        }
       }
-    }
+    });
 
     res.status(201).json({ ok: true, savedCents: newSaved, isCompleted: Boolean(isCompleted) });
   });
 
-  app.delete('/api/goals/:id', requireAuth, (req: AuthedRequest, res) => {
-    db.prepare('DELETE FROM savings_goals WHERE id = ? AND user_id = ?').run(String(req.params.id), req.user!.id);
+  app.delete('/api/goals/:id', requireAuth, async (req: AuthedRequest, res) => {
+    await db.run('DELETE FROM savings_goals WHERE id = ? AND user_id = ?', String(req.params.id), req.user!.id);
     res.json({ ok: true });
   });
 
   // ---------------- SPLITS & IOUs ----------------
-  app.get('/api/splits', requireAuth, (req: AuthedRequest, res) => {
-    const rows = db
-      .prepare("SELECT * FROM splits WHERE user_id = ? ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, tx_date DESC, created_at DESC")
-      .all(req.user!.id) as Array<Record<string, unknown>>;
+  app.get('/api/splits', requireAuth, async (req: AuthedRequest, res) => {
+    const rows = await db.all<Record<string, unknown>>(
+      "SELECT * FROM splits WHERE user_id = ? ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, tx_date DESC, created_at DESC",
+      req.user!.id,
+    );
     res.json({
       splits: rows.map((r) => ({
         id: String(r.id),
@@ -1630,7 +1679,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     });
   });
 
-  app.post('/api/splits', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/splits', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       direction: z.enum(['owed_to_me', 'i_owe']),
       personName: z.string().trim().min(1).max(60),
@@ -1647,45 +1696,52 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
     const d = parsed.data;
     const id = createId('spl');
-    db.prepare(`
-      INSERT INTO splits (id, user_id, direction, person_name, title, amount_cents, tx_date, due_date, status, note, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
-    `).run(id, req.user!.id, d.direction, d.personName, d.title, d.amountCents, d.txDate, d.dueDate, d.note, new Date().toISOString());
+    await db.run(
+      `INSERT INTO splits (id, user_id, direction, person_name, title, amount_cents, tx_date, due_date, status, note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+      id,
+      req.user!.id,
+      d.direction,
+      d.personName,
+      d.title,
+      d.amountCents,
+      d.txDate,
+      d.dueDate,
+      d.note,
+      new Date().toISOString(),
+    );
     res.status(201).json({ id });
   });
 
-  app.patch('/api/splits/:id', requireAuth, (req: AuthedRequest, res) => {
+  app.patch('/api/splits/:id', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const existing = db.prepare('SELECT * FROM splits WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | Record<string, unknown>
-      | undefined;
+    const existing = await db.get<Record<string, unknown>>('SELECT * FROM splits WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!existing) {
       res.status(404).json({ error: 'Split entry not found.' });
       return;
     }
     const status = req.body?.status === 'settled' ? 'settled' : 'open';
     const settledAt = status === 'settled' ? new Date().toISOString() : null;
-    db.prepare('UPDATE splits SET status = ?, settled_at = ? WHERE id = ? AND user_id = ?').run(status, settledAt, id, req.user!.id);
+    await db.run('UPDATE splits SET status = ?, settled_at = ? WHERE id = ? AND user_id = ?', status, settledAt, id, req.user!.id);
 
-    // Optional: automatically record the settlement in transactions
     if (status === 'settled' && req.body?.recordTransaction && typeof req.body?.accountId === 'string') {
-      const cb = db.prepare("SELECT id FROM cashbooks WHERE user_id = ? AND type = 'personal' LIMIT 1").get(req.user!.id) as
-        | { id: string }
-        | undefined;
-      const acc = db.prepare('SELECT id FROM accounts WHERE id = ? AND user_id = ?').get(req.body.accountId, req.user!.id);
+      const cb = await db.get<{ id: string }>("SELECT id FROM cashbooks WHERE user_id = ? AND type = 'personal' LIMIT 1", req.user!.id);
+      const acc = await db.get('SELECT id FROM accounts WHERE id = ? AND user_id = ?', req.body.accountId, req.user!.id);
       if (cb && acc) {
         const txType = existing.direction === 'owed_to_me' ? 'income' : 'expense';
         const catName = existing.direction === 'owed_to_me' ? 'Friends' : 'Social';
-        const cat = db.prepare('SELECT id FROM categories WHERE user_id = ? AND type = ? AND name = ? LIMIT 1').get(req.user!.id, txType, catName) as
-          | { id: string }
-          | undefined;
+        const cat = await db.get<{ id: string }>(
+          'SELECT id FROM categories WHERE user_id = ? AND type = ? AND name = ? LIMIT 1',
+          req.user!.id,
+          txType,
+          catName,
+        );
         const now = new Date().toISOString();
-        db.prepare(`
-          INSERT INTO transactions (
+        await db.run(
+          `INSERT INTO transactions (
             id, user_id, cashbook_id, type, amount_cents, account_id, category_id, category_name,
             title, note, tx_date, tx_time, affects_balance, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '12:00', 1, ?, ?)
-        `).run(
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '12:00', 1, ?, ?)`,
           createId('tx'),
           req.user!.id,
           cb.id,
@@ -1705,25 +1761,24 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     res.json({ ok: true });
   });
 
-  app.delete('/api/splits/:id', requireAuth, (req: AuthedRequest, res) => {
-    db.prepare('DELETE FROM splits WHERE id = ? AND user_id = ?').run(String(req.params.id), req.user!.id);
+  app.delete('/api/splits/:id', requireAuth, async (req: AuthedRequest, res) => {
+    await db.run('DELETE FROM splits WHERE id = ? AND user_id = ?', String(req.params.id), req.user!.id);
     res.json({ ok: true });
   });
 
   // ---------------- RECURRING RULES ----------------
-  app.get('/api/recurring', requireAuth, (req: AuthedRequest, res) => {
-    const cycle = getCycleForDate(todayIso(), req.user!.monthly_start_day, 0);
-    const rows = db
-      .prepare(`
-        SELECT r.*, a.name as account_name, c.name as category_name, c.color as category_color, cb.name as cashbook_name
-        FROM recurring_rules r
-        LEFT JOIN accounts a ON a.id = r.account_id
-        LEFT JOIN categories c ON c.id = r.category_id
-        LEFT JOIN cashbooks cb ON cb.id = r.cashbook_id
-        WHERE r.user_id = ?
-        ORDER BY r.active DESC, r.day_of_month ASC
-      `)
-      .all(req.user!.id) as Array<Record<string, unknown>>;
+  app.get('/api/recurring', requireAuth, async (req: AuthedRequest, res) => {
+    const cycle = getCycleForDate(todayIso(), Number(req.user!.monthly_start_day || 1), 0);
+    const rows = await db.all<Record<string, unknown>>(
+      `SELECT r.*, a.name as account_name, c.name as category_name, c.color as category_color, cb.name as cashbook_name
+       FROM recurring_rules r
+       LEFT JOIN accounts a ON a.id = r.account_id
+       LEFT JOIN categories c ON c.id = r.category_id
+       LEFT JOIN cashbooks cb ON cb.id = r.cashbook_id
+       WHERE r.user_id = ?
+       ORDER BY r.active DESC, r.day_of_month ASC`,
+      req.user!.id,
+    );
 
     res.json({
       currentCycleKey: cycle.cycleKey,
@@ -1740,7 +1795,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
         categoryName: String(r.category_name || 'Others'),
         categoryColor: String(r.category_color || '#64748B'),
         dayOfMonth: Number(r.day_of_month),
-        active: Boolean(r.active),
+        active: Boolean(Number(r.active || 0)),
         lastLoggedCycle: String(r.last_logged_cycle || ''),
         loggedThisCycle: String(r.last_logged_cycle || '') === cycle.cycleKey,
         note: String(r.note || ''),
@@ -1748,7 +1803,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     });
   });
 
-  app.post('/api/recurring', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/recurring', requireAuth, async (req: AuthedRequest, res) => {
     const schema = z.object({
       cashbookId: z.string().min(1),
       type: z.enum(['income', 'expense']),
@@ -1766,34 +1821,42 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     }
     const d = parsed.data;
     const id = createId('rec');
-    db.prepare(`
-      INSERT INTO recurring_rules (id, user_id, cashbook_id, type, title, amount_cents, account_id, category_id, day_of_month, active, note, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `).run(id, req.user!.id, d.cashbookId, d.type, d.title, d.amountCents, d.accountId, d.categoryId || null, d.dayOfMonth, d.note, new Date().toISOString());
+    await db.run(
+      `INSERT INTO recurring_rules (id, user_id, cashbook_id, type, title, amount_cents, account_id, category_id, day_of_month, active, note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      id,
+      req.user!.id,
+      d.cashbookId,
+      d.type,
+      d.title,
+      d.amountCents,
+      d.accountId,
+      d.categoryId || null,
+      d.dayOfMonth,
+      d.note,
+      new Date().toISOString(),
+    );
     res.status(201).json({ id });
   });
 
-  app.post('/api/recurring/:id/log', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/recurring/:id/log', requireAuth, async (req: AuthedRequest, res) => {
     const id = String(req.params.id);
-    const rule = db.prepare('SELECT * FROM recurring_rules WHERE id = ? AND user_id = ?').get(id, req.user!.id) as
-      | Record<string, unknown>
-      | undefined;
+    const rule = await db.get<Record<string, unknown>>('SELECT * FROM recurring_rules WHERE id = ? AND user_id = ?', id, req.user!.id);
     if (!rule) {
       res.status(404).json({ error: 'Recurring rule not found.' });
       return;
     }
-    const cycle = getCycleForDate(todayIso(), req.user!.monthly_start_day, 0);
+    const cycle = getCycleForDate(todayIso(), Number(req.user!.monthly_start_day || 1), 0);
     const cat = rule.category_id
-      ? (db.prepare('SELECT name FROM categories WHERE id = ?').get(String(rule.category_id)) as { name: string } | undefined)
+      ? await db.get<{ name: string }>('SELECT name FROM categories WHERE id = ?', String(rule.category_id))
       : undefined;
     const now = new Date().toISOString();
     const txId = createId('tx');
-    db.prepare(`
-      INSERT INTO transactions (
+    await db.run(
+      `INSERT INTO transactions (
         id, user_id, cashbook_id, type, amount_cents, account_id, category_id, category_name,
         title, note, tx_date, tx_time, affects_balance, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '09:00', 1, ?, ?)
-    `).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '09:00', 1, ?, ?)`,
       txId,
       req.user!.id,
       String(rule.cashbook_id),
@@ -1808,43 +1871,41 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       now,
       now,
     );
-    db.prepare('UPDATE recurring_rules SET last_logged_cycle = ? WHERE id = ? AND user_id = ?').run(cycle.cycleKey, id, req.user!.id);
+    await db.run('UPDATE recurring_rules SET last_logged_cycle = ? WHERE id = ? AND user_id = ?', cycle.cycleKey, id, req.user!.id);
     res.status(201).json({ ok: true, transactionId: txId });
   });
 
-  app.delete('/api/recurring/:id', requireAuth, (req: AuthedRequest, res) => {
-    db.prepare('DELETE FROM recurring_rules WHERE id = ? AND user_id = ?').run(String(req.params.id), req.user!.id);
+  app.delete('/api/recurring/:id', requireAuth, async (req: AuthedRequest, res) => {
+    await db.run('DELETE FROM recurring_rules WHERE id = ? AND user_id = ?', String(req.params.id), req.user!.id);
     res.json({ ok: true });
   });
 
-  // ---------------- FULL BACKUP ----------------
-  app.get('/api/export/backup.json', requireAuth, (req: AuthedRequest, res) => {
+  // ---------------- FULL BACKUP EXPORT ----------------
+  app.get('/api/export/backup.json', requireAuth, async (req: AuthedRequest, res) => {
     const uid = req.user!.id;
     const payload = {
       exportedAt: new Date().toISOString(),
       app: 'Pocketbook',
       profile: sanitizeUser(req.user!),
-      accounts: db.prepare('SELECT * FROM accounts WHERE user_id = ?').all(uid),
-      cashbooks: db.prepare('SELECT * FROM cashbooks WHERE user_id = ?').all(uid),
-      categories: db.prepare('SELECT * FROM categories WHERE user_id = ?').all(uid),
-      transactions: db.prepare('SELECT * FROM transactions WHERE user_id = ?').all(uid),
-      budgets: db.prepare('SELECT * FROM category_budgets WHERE user_id = ?').all(uid),
-      goals: db.prepare('SELECT * FROM savings_goals WHERE user_id = ?').all(uid),
-      splits: db.prepare('SELECT * FROM splits WHERE user_id = ?').all(uid),
-      recurring: db.prepare('SELECT * FROM recurring_rules WHERE user_id = ?').all(uid),
+      accounts: await db.all('SELECT * FROM accounts WHERE user_id = ?', uid),
+      cashbooks: await db.all('SELECT * FROM cashbooks WHERE user_id = ?', uid),
+      categories: await db.all('SELECT * FROM categories WHERE user_id = ?', uid),
+      transactions: await db.all('SELECT * FROM transactions WHERE user_id = ?', uid),
+      budgets: await db.all('SELECT * FROM category_budgets WHERE user_id = ?', uid),
+      goals: await db.all('SELECT * FROM savings_goals WHERE user_id = ?', uid),
+      splits: await db.all('SELECT * FROM splits WHERE user_id = ?', uid),
+      recurring: await db.all('SELECT * FROM recurring_rules WHERE user_id = ?', uid),
     };
-    logSecurityEvent(db, uid, 'data_export', getClientIp(req), 'Exported JSON backup');
+    await logSecurityEvent(db, uid, 'data_export', getClientIp(req), 'Exported JSON backup');
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Content-Disposition', 'attachment; filename="pocketbook-backup.json"');
     res.send(JSON.stringify(payload, null, 2));
   });
 
-  // Error handler for unknown /api routes
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Serve built SPA in production
   const staticDir = options?.staticDir || path.join(process.cwd(), 'dist');
   if (fs.existsSync(staticDir)) {
     app.use(express.static(staticDir));
@@ -1853,7 +1914,6 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     });
   }
 
-  // Global error handler (never leak stack traces)
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error('[Pocketbook API error]', err.message);
     res.status(500).json({ error: 'Something went wrong on the server. Please try again.' });

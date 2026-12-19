@@ -98,8 +98,26 @@ export interface CycleRange {
   daysRemaining: number;
 }
 
+export interface PersistenceMeta {
+  engine: 'postgres' | 'sqlite';
+  isPersistentCloud: boolean;
+  label: string;
+  ephemeralWarning: boolean;
+}
+
+export interface StudentInsights {
+  avgDailySpendCents: number;
+  projectedSpendCents: number;
+  projectedMonthEndBalanceCents: number;
+  runwayDays: number | null;
+  topCategory: { name: string; amountCents: number; sharePct: number } | null;
+  healthMood: 'great' | 'steady' | 'caution' | 'alert';
+}
+
 export interface DashboardData {
   cycle: CycleRange;
+  persistence?: PersistenceMeta;
+  insights?: StudentInsights;
   kpis: {
     incomeCents: number;
     expenseCents: number;
