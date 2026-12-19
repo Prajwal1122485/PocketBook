@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: pocketbook
+    runtime: docker
+    plan: starter
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: POCKETBOOK_HTTPS
+        value: "1"
+      - key: POCKETBOOK_DB_PATH
+        value: /var/data/pocketbook.sqlite
+    disk:
+      name: pocketbook-data
+      mountPath: /var/data
+      sizeGB: 1

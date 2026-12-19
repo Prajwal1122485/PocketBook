@@ -1,0 +1,13 @@
+node_modules
+dist
+dist-server
+data
+.git
+.env
+.env.*
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+tests
+README.md

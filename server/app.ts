@@ -63,11 +63,19 @@ function sanitizeUser(u: UserRow) {
   };
 }
 
-function setSessionCookie(res: Response, rawToken: string, maxAgeMs: number): void {
+function isSecureRequest(req?: Request): boolean {
+  if (process.env.POCKETBOOK_HTTPS === '1') return true;
+  if (!req) return false;
+  if (req.secure) return true;
+  const proto = req.get('x-forwarded-proto');
+  return typeof proto === 'string' && proto.split(',')[0].trim() === 'https';
+}
+
+function setSessionCookie(res: Response, rawToken: string, maxAgeMs: number, req?: Request): void {
   res.cookie(SESSION_COOKIE_NAME, rawToken, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production' && process.env.POCKETBOOK_HTTPS === '1',
+    secure: isSecureRequest(req),
     path: '/',
     maxAge: maxAgeMs,
     expires: new Date(Date.now() + maxAgeMs),
@@ -93,6 +101,9 @@ const nonNegCentsSchema = z.number().int().min(0).max(10_000_000_000);
 export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
   const app = express();
   app.disable('x-powered-by');
+  if (process.env.NODE_ENV === 'production') {
+    app.set('trust proxy', 1);
+  }
   app.use(securityHeaders);
   app.use(express.json({ limit: '1mb' }));
   app.use(cookieParser());
@@ -205,7 +216,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
     if (remainingMs > SHORT_SESSION_MS && remainingMs < PERSISTENT_SESSION_MS - 24 * 60 * 60 * 1000) {
       const renewedExpires = new Date(Date.now() + PERSISTENT_SESSION_MS).toISOString();
       db.prepare('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?').run(nowIso, renewedExpires, session.id);
-      setSessionCookie(res, rawToken, PERSISTENT_SESSION_MS);
+      setSessionCookie(res, rawToken, PERSISTENT_SESSION_MS, req);
     } else {
       db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(nowIso, session.id);
     }
@@ -228,7 +239,7 @@ export function createApp(db: DatabaseSync, options?: { staticDir?: string }) {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(sessionId, userId, tokenHash, userAgent, ip, now, now, expiresAt);
 
-    setSessionCookie(res, rawToken, maxAgeMs);
+    setSessionCookie(res, rawToken, maxAgeMs, req);
     return sessionId;
   }
 

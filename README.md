@@ -21,7 +21,7 @@ A personal expense, income, and multi-cashbook tracker built for college student
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, Recharts, Lucide Icons
 - **Backend**: Express 5, TypeScript, Node.js 24 native `node:sqlite` (`DatabaseSync`, WAL mode), Zod
 
-## Quick Start
+## Quick Start (Local)
 
 ```bash
 npm install
@@ -43,3 +43,20 @@ npm run dev
 npm run typecheck
 npm test
 ```
+
+## Cloud Deployment (Persistent SQLite)
+
+> Pocketbook uses Node 24's built-in SQLite database (`node:sqlite`), so deploy it on a host with a **persistent disk/volume** (not Vercel serverless, which wipes local files on cold starts).
+
+### Option 1: Render (`render.yaml` Blueprint)
+1. Go to [render.com](https://render.com) → **New → Blueprint**.
+2. Connect `https://github.com/Prajwal1122485/PocketBook`.
+3. Render automatically reads `render.yaml`, builds the Node 24 `Dockerfile`, mounts a 1 GB persistent disk at `/var/data`, and sets `POCKETBOOK_DB_PATH=/var/data/pocketbook.sqlite`.
+*(Note: Render requires the Starter plan or higher for persistent disks.)*
+
+### Option 2: Railway (`railway.toml`)
+1. Go to [railway.app](https://railway.app) → **New Project → Deploy from GitHub repo**.
+2. Select `Prajwal1122485/PocketBook` — Railway automatically detects `railway.toml` + `Dockerfile`.
+3. Open **Service → Volumes → Add Volume** and mount it to `/var/data`.
+4. Set environment variable `POCKETBOOK_DB_PATH=/var/data/pocketbook.sqlite` and `POCKETBOOK_HTTPS=1`.
+5. Generate a public domain under **Settings → Networking**.
