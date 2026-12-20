@@ -14,6 +14,7 @@ import { SpecializedCashbooksPage } from './pages/SpecializedCashbooksPage';
 import { BudgetsPage } from './pages/BudgetsPage';
 import { StudentToolsPage } from './pages/StudentToolsPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { MoneyFlowPage } from './pages/MoneyFlowPage';
 import { Button } from './components/ui';
 
 function AppShell() {
@@ -51,6 +52,8 @@ function AppShell() {
     switch (route) {
       case 'dashboard':
         return <DashboardPage />;
+      case 'money-flow':
+        return <MoneyFlowPage />;
       case 'transactions':
         return <TransactionsPage />;
       case 'calendar':

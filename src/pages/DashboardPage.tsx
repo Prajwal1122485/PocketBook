@@ -370,10 +370,15 @@ export function DashboardPage() {
                 : 'Set a monthly expense cap and savings target to unlock safe-to-spend daily pacing.'}
             </p>
           </div>
-          <Button size="sm" variant="secondary" onClick={() => setRoute('budgets')}>
-            <Target className="w-3.5 h-3.5" />
-            {kpis.monthlyExpenseBudgetCents > 0 ? 'Adjust budgets' : 'Set monthly budget'}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => setRoute('money-flow')}>
+              <ArrowRightLeft className="w-3.5 h-3.5" /> Distribute / Emergency
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => setRoute('budgets')}>
+              <Target className="w-3.5 h-3.5" />
+              {kpis.monthlyExpenseBudgetCents > 0 ? 'Adjust budgets' : 'Set monthly budget'}
+            </Button>
+          </div>
         </div>
         {kpis.monthlyExpenseBudgetCents > 0 && (
           <div>

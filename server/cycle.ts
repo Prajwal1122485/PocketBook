@@ -103,3 +103,40 @@ export function getCycleByKey(cycleKey: string, startDay: number): CycleRange {
   const anchor = formatIsoDate(y, m - 1, Math.min(clampedStart, daysInMonth(y, m - 1)));
   return getCycleForDate(anchor, clampedStart, 0);
 }
+
+/**
+ * Supports flexible income-triggered cycles ("whenever income arrives, my month starts!").
+ */
+export function getActiveCycleForUser(
+  cycleMode: string | undefined,
+  lastCycleStartDate: string | undefined,
+  startDay: number,
+  offsetMonths = 0,
+): CycleRange {
+  if (cycleMode === 'income_triggered' && lastCycleStartDate && /^\d{4}-\d{2}-\d{2}$/.test(lastCycleStartDate) && offsetMonths === 0) {
+    const startDate = lastCycleStartDate;
+    const today = todayIso();
+    const endDate = today >= startDate ? today : startDate;
+
+    const s = parseIsoDate(startDate);
+    const e = parseIsoDate(endDate);
+    const startUtc = Date.UTC(s.year, s.month, s.day);
+    const endUtc = Date.UTC(e.year, e.month, e.day);
+    const msDay = 86_400_000;
+    const daysElapsed = Math.max(1, Math.round((endUtc - startUtc) / msDay) + 1);
+    const daysTotal = Math.max(daysElapsed, 30);
+    const daysRemaining = Math.max(1, daysTotal - daysElapsed + 1);
+    const label = `Since ${MONTHS_SHORT[s.month]} ${s.day}, ${s.year} · Day ${daysElapsed}`;
+
+    return {
+      startDate,
+      endDate,
+      cycleKey: `inc-${startDate}`,
+      label,
+      daysTotal,
+      daysElapsed,
+      daysRemaining,
+    };
+  }
+  return getCycleForDate(todayIso(), startDay, offsetMonths);
+}

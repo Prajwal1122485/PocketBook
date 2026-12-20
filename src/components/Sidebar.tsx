@@ -11,6 +11,7 @@ import {
   Plus,
   Printer,
   Settings,
+  Split,
   Target,
   Users,
   X,
@@ -33,6 +34,7 @@ const NAV_GROUPS: NavGroup[] = [
   {
     label: 'Money',
     items: [
+      { id: 'money-flow', label: 'Money Flow', icon: <Split className="w-4 h-4" /> },
       { id: 'transactions', label: 'Transactions', icon: <ListOrdered className="w-4 h-4" /> },
       { id: 'calendar', label: 'Calendar', icon: <CalendarDays className="w-4 h-4" /> },
       { id: 'accounts', label: 'Accounts & Cash', icon: <Landmark className="w-4 h-4" /> },

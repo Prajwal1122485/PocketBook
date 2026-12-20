@@ -2,6 +2,7 @@ export type ThemeMode = 'light' | 'paper' | 'dark';
 export type AccentMode = 'forest' | 'slate' | 'terracotta' | 'ink';
 export type FontSizeMode = 'sm' | 'md' | 'lg' | 'xl';
 export type AccountType = 'bank' | 'cash' | 'upi' | 'wallet';
+export type AccountRole = 'income' | 'expense' | 'savings' | 'general';
 export type CashbookType = 'personal' | 'project' | 'team' | 'business';
 export type TxType = 'income' | 'expense' | 'transfer';
 
@@ -12,6 +13,8 @@ export interface User {
   collegeName: string;
   currency: string;
   monthlyStartDay: number;
+  cycleMode?: 'fixed_day' | 'income_triggered';
+  lastCycleStartDate?: string;
   theme: ThemeMode;
   accent: AccentMode;
   fontSize: FontSizeMode;
@@ -32,6 +35,8 @@ export interface Account {
   balanceCents: number;
   isDefault: boolean;
   isArchived: boolean;
+  role?: AccountRole;
+  upiId?: string;
   color: string;
   sortOrder: number;
   createdAt: string;
@@ -199,8 +204,44 @@ export interface SessionInfo {
   isCurrent: boolean;
 }
 
+export interface UpiTransferInstruction {
+  label: string;
+  toAccountName: string;
+  upiId: string;
+  amountCents: number;
+  note: string;
+}
+
+export interface MoneyFlowSummary {
+  cycle: CycleRange;
+  cycleMode: 'fixed_day' | 'income_triggered';
+  lastCycleStartDate: string;
+  incomeAccount: Account | null;
+  expenseAccount: Account | null;
+  savingsAccount: Account | null;
+  accounts: Account[];
+  strictBudgetCents: number;
+  savingsTargetCents: number;
+  cycleIncomeCents: number;
+  cycleExpenseCents: number;
+  budgetRemainingCents: number;
+  totalBalanceCents: number;
+  emergencyDraws: Array<{
+    id: string;
+    amountCents: number;
+    reason: string;
+    previousBudgetCents: number;
+    newBudgetCents: number;
+    savingsName: string;
+    expenseName: string;
+    txDate: string;
+    createdAt: string;
+  }>;
+}
+
 export type RouteId =
   | 'dashboard'
+  | 'money-flow'
   | 'transactions'
   | 'calendar'
   | 'accounts'

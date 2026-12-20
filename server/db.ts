@@ -202,7 +202,51 @@ export async function initDatabase(options?: string | { dbPath?: string; databas
     CREATE INDEX IF NOT EXISTS idx_tx_user_cashbook ON transactions(user_id, cashbook_id);
     CREATE INDEX IF NOT EXISTS idx_tx_user_account ON transactions(user_id, account_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+    CREATE TABLE IF NOT EXISTS emergency_draws (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      savings_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+      expense_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+      amount_cents ${moneyCol} NOT NULL CHECK (amount_cents > 0),
+      reason TEXT NOT NULL,
+      previous_budget_cents ${moneyCol} NOT NULL DEFAULT 0,
+      new_budget_cents ${moneyCol} NOT NULL DEFAULT 0,
+      tx_date TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
+
+  // Safe, idempotent migrations for existing PostgreSQL & SQLite databases
+  const safeAlter = async (sqlPg: string, sqlSqlite: string) => {
+    try {
+      await db.exec(db.engine === 'postgres' ? sqlPg : sqlSqlite);
+    } catch {
+      // Column already exists (SQLite has no ADD COLUMN IF NOT EXISTS)
+    }
+  };
+
+  await safeAlter(
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS cycle_mode TEXT NOT NULL DEFAULT 'fixed_day';",
+    "ALTER TABLE users ADD COLUMN cycle_mode TEXT NOT NULL DEFAULT 'fixed_day';",
+  );
+  await safeAlter(
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_cycle_start_date TEXT NOT NULL DEFAULT '';",
+    "ALTER TABLE users ADD COLUMN last_cycle_start_date TEXT NOT NULL DEFAULT '';",
+  );
+  await safeAlter(
+    "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'general';",
+    "ALTER TABLE accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'general';",
+  );
+  await safeAlter(
+    "ALTER TABLE accounts ADD COLUMN IF NOT EXISTS upi_id TEXT NOT NULL DEFAULT '';",
+    "ALTER TABLE accounts ADD COLUMN upi_id TEXT NOT NULL DEFAULT '';",
+  );
+
+  // Assign sensible default role to the user's primary default bank if still 'general'
+  await db.run(
+    "UPDATE accounts SET role = 'income' WHERE is_default = 1 AND (role IS NULL OR role = 'general')",
+  );
 
   return db;
 }
@@ -249,8 +293,8 @@ export async function seedUserDefaults(
 
   const bankAccountId = createId('acc');
   await tx.run(
-    `INSERT INTO accounts (id, user_id, name, type, bank_name, account_last4, opening_balance_cents, is_default, color, sort_order, created_at)
-     VALUES (?, ?, ?, 'bank', ?, ?, ?, 1, '#1B5E48', 0, ?)`,
+    `INSERT INTO accounts (id, user_id, name, type, bank_name, account_last4, opening_balance_cents, is_default, role, color, sort_order, created_at)
+     VALUES (?, ?, ?, 'bank', ?, ?, ?, 1, 'income', '#1B5E48', 0, ?)`,
     bankAccountId,
     userId,
     options.bankLabel.trim() || `${options.bankName} Account`,

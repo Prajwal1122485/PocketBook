@@ -18,7 +18,7 @@ import {
   csvEscape,
   getClientIp,
 } from './security.js';
-import { getCycleForDate, todayIso } from './cycle.js';
+import { getActiveCycleForUser, getCycleForDate, todayIso } from './cycle.js';
 
 export const SESSION_COOKIE_NAME = 'pb_session';
 
@@ -31,6 +31,8 @@ interface UserRow {
   college_name: string;
   currency: string;
   monthly_start_day: number;
+  cycle_mode: string;
+  last_cycle_start_date: string;
   theme: string;
   accent: string;
   font_size: string;
@@ -53,6 +55,8 @@ function sanitizeUser(u: UserRow) {
     collegeName: u.college_name || '',
     currency: u.currency,
     monthlyStartDay: Number(u.monthly_start_day || 1),
+    cycleMode: (u.cycle_mode === 'income_triggered' ? 'income_triggered' : 'fixed_day') as 'fixed_day' | 'income_triggered',
+    lastCycleStartDate: String(u.last_cycle_start_date || ''),
     theme: u.theme,
     accent: u.accent,
     fontSize: u.font_size,
@@ -179,6 +183,12 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
         balanceCents,
         isDefault: Boolean(Number(acc.is_default || 0)),
         isArchived,
+        role: (['income', 'expense', 'savings', 'general'].includes(String(acc.role || '')) ? String(acc.role) : 'general') as
+          | 'income'
+          | 'expense'
+          | 'savings'
+          | 'general',
+        upiId: String(acc.upi_id || ''),
         color: String(acc.color || '#1B5E48'),
         sortOrder: Number(acc.sort_order || 0),
         createdAt: String(acc.created_at),
@@ -495,6 +505,8 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       collegeName: z.string().trim().max(120).optional(),
       currency: z.enum(CURRENCIES as [string, ...string[]]).optional(),
       monthlyStartDay: z.number().int().min(1).max(28).optional(),
+      cycleMode: z.enum(['fixed_day', 'income_triggered']).optional(),
+      lastCycleStartDate: z.string().regex(/^$|^\d{4}-\d{2}-\d{2}$/).optional(),
       theme: z.enum(['light', 'paper', 'dark']).optional(),
       accent: z.enum(['forest', 'slate', 'terracotta', 'ink']).optional(),
       fontSize: z.enum(['sm', 'md', 'lg', 'xl']).optional(),
@@ -511,6 +523,7 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     await db.run(
       `UPDATE users SET
         name = ?, college_name = ?, currency = ?, monthly_start_day = ?,
+        cycle_mode = ?, last_cycle_start_date = ?,
         theme = ?, accent = ?, font_size = ?,
         monthly_expense_budget_cents = ?, monthly_savings_target_cents = ?, updated_at = ?
       WHERE id = ?`,
@@ -518,6 +531,8 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       d.collegeName ?? u.college_name,
       d.currency ?? u.currency,
       d.monthlyStartDay ?? Number(u.monthly_start_day),
+      d.cycleMode ?? (u.cycle_mode || 'fixed_day'),
+      d.lastCycleStartDate ?? String(u.last_cycle_start_date || ''),
       d.theme ?? u.theme,
       d.accent ?? u.accent,
       d.fontSize ?? u.font_size,
@@ -543,6 +558,8 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       accountLast4: z.string().trim().max(4).optional().default(''),
       openingBalanceCents: nonNegCentsSchema.optional().default(0),
       isDefault: z.boolean().optional().default(false),
+      role: z.enum(['income', 'expense', 'savings', 'general']).optional().default('general'),
+      upiId: z.string().trim().max(100).optional().default(''),
       color: z.string().trim().max(20).optional().default('#1B5E48'),
     });
     const parsed = schema.safeParse(req.body);
@@ -555,10 +572,13 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     if (d.isDefault) {
       await db.run('UPDATE accounts SET is_default = 0 WHERE user_id = ?', req.user!.id);
     }
+    if (d.role !== 'general') {
+      await db.run('UPDATE accounts SET role = ? WHERE user_id = ? AND role = ?', 'general', req.user!.id, d.role);
+    }
     const countRow = await db.get<{ c: number | string }>('SELECT COUNT(*) as c FROM accounts WHERE user_id = ?', req.user!.id);
     await db.run(
-      `INSERT INTO accounts (id, user_id, name, type, bank_name, account_last4, opening_balance_cents, is_default, color, sort_order, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO accounts (id, user_id, name, type, bank_name, account_last4, opening_balance_cents, is_default, role, upi_id, color, sort_order, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       req.user!.id,
       d.name,
@@ -567,6 +587,8 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       d.accountLast4.replace(/\D/g, '').slice(-4),
       d.openingBalanceCents,
       d.isDefault ? 1 : 0,
+      d.role,
+      d.upiId,
       d.color,
       Number(countRow?.c || 0),
       new Date().toISOString(),
@@ -588,6 +610,8 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       openingBalanceCents: nonNegCentsSchema.optional(),
       isDefault: z.boolean().optional(),
       isArchived: z.boolean().optional(),
+      role: z.enum(['income', 'expense', 'savings', 'general']).optional(),
+      upiId: z.string().trim().max(100).optional(),
       color: z.string().trim().max(20).optional(),
     });
     const parsed = schema.safeParse(req.body);
@@ -599,10 +623,13 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     if (d.isDefault) {
       await db.run('UPDATE accounts SET is_default = 0 WHERE user_id = ?', req.user!.id);
     }
+    if (d.role && d.role !== 'general') {
+      await db.run('UPDATE accounts SET role = ? WHERE user_id = ? AND role = ? AND id != ?', 'general', req.user!.id, d.role, id);
+    }
     await db.run(
       `UPDATE accounts SET
         name = ?, bank_name = ?, account_last4 = ?, opening_balance_cents = ?,
-        is_default = ?, is_archived = ?, color = ?
+        is_default = ?, is_archived = ?, role = ?, upi_id = ?, color = ?
        WHERE id = ? AND user_id = ?`,
       d.name ?? String(existing.name),
       d.bankName ?? String(existing.bank_name || ''),
@@ -610,6 +637,8 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       d.openingBalanceCents ?? Number(existing.opening_balance_cents || 0),
       d.isDefault !== undefined ? (d.isDefault ? 1 : 0) : Number(existing.is_default || 0),
       d.isArchived !== undefined ? (d.isArchived ? 1 : 0) : Number(existing.is_archived || 0),
+      d.role ?? String(existing.role || 'general'),
+      d.upiId ?? String(existing.upi_id || ''),
       d.color ?? String(existing.color || '#1B5E48'),
       id,
       req.user!.id,
@@ -1165,7 +1194,7 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     const user = req.user!;
     const cycleOffset = Number(req.query.cycleOffset || 0);
     const safeOffset = Number.isFinite(cycleOffset) ? Math.max(-36, Math.min(12, Math.trunc(cycleOffset))) : 0;
-    const cycle = getCycleForDate(todayIso(), Number(user.monthly_start_day || 1), safeOffset);
+    const cycle = getActiveCycleForUser(user.cycle_mode, user.last_cycle_start_date, Number(user.monthly_start_day || 1), safeOffset);
     const accountData = await getAccountsWithBalances(user.id);
 
     const cycleTotals = await db.get<{ income_cents: number | string; expense_cents: number | string; tx_count: number | string }>(
@@ -1409,7 +1438,7 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
   // ---------------- BUDGETS ----------------
   app.get('/api/budgets', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
-    const cycle = getCycleForDate(todayIso(), Number(user.monthly_start_day || 1), 0);
+    const cycle = getActiveCycleForUser(user.cycle_mode, user.last_cycle_start_date, Number(user.monthly_start_day || 1), 0);
     const categories = await db.all<{ id: string; name: string; color: string; icon: string }>(
       "SELECT id, name, color, icon FROM categories WHERE user_id = ? AND type = 'expense' ORDER BY sort_order, name",
       user.id,
@@ -1878,6 +1907,354 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
   app.delete('/api/recurring/:id', requireAuth, async (req: AuthedRequest, res) => {
     await db.run('DELETE FROM recurring_rules WHERE id = ? AND user_id = ?', String(req.params.id), req.user!.id);
     res.json({ ok: true });
+  });
+
+  // ---------------- MONEY FLOW (Income Hub → Expense + PhonePe Savings Vault) ----------------
+  app.get('/api/money-flow/summary', requireAuth, async (req: AuthedRequest, res) => {
+    const user = req.user!;
+    const cycle = getActiveCycleForUser(user.cycle_mode, user.last_cycle_start_date, Number(user.monthly_start_day || 1), 0);
+    const accountData = await getAccountsWithBalances(user.id);
+    const active = accountData.accounts.filter((a) => !a.isArchived);
+
+    const incomeAccount = active.find((a) => a.role === 'income') || active.find((a) => a.isDefault) || active[0] || null;
+    const expenseAccount = active.find((a) => a.role === 'expense') || active.find((a) => a.id !== incomeAccount?.id && a.type === 'bank') || null;
+    const savingsAccount = active.find((a) => a.role === 'savings') || active.find((a) => a.type === 'wallet' && a.id !== incomeAccount?.id && a.id !== expenseAccount?.id) || null;
+
+    const cycleTotals = await db.get<{ inc: number | string; exp: number | string }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN t.type = 'income' THEN t.amount_cents ELSE 0 END), 0) as inc,
+         COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount_cents ELSE 0 END), 0) as exp
+       FROM transactions t
+       JOIN cashbooks cb ON cb.id = t.cashbook_id
+       WHERE t.user_id = ? AND cb.include_in_personal = 1 AND t.tx_date BETWEEN ? AND ?`,
+      user.id,
+      cycle.startDate,
+      cycle.endDate,
+    );
+
+    const draws = await db.all<Record<string, unknown>>(
+      `SELECT d.*, sa.name as savings_name, ea.name as expense_name
+       FROM emergency_draws d
+       LEFT JOIN accounts sa ON sa.id = d.savings_account_id
+       LEFT JOIN accounts ea ON ea.id = d.expense_account_id
+       WHERE d.user_id = ?
+       ORDER BY d.created_at DESC
+       LIMIT 20`,
+      user.id,
+    );
+
+    const strictBudgetCents = Number(user.monthly_expense_budget_cents || 0);
+    const spentCents = Number(cycleTotals?.exp || 0);
+
+    res.json({
+      cycle,
+      cycleMode: user.cycle_mode === 'income_triggered' ? 'income_triggered' : 'fixed_day',
+      lastCycleStartDate: String(user.last_cycle_start_date || ''),
+      incomeAccount,
+      expenseAccount,
+      savingsAccount,
+      accounts: active,
+      strictBudgetCents,
+      savingsTargetCents: Number(user.monthly_savings_target_cents || 0),
+      cycleIncomeCents: Number(cycleTotals?.inc || 0),
+      cycleExpenseCents: spentCents,
+      budgetRemainingCents: strictBudgetCents - spentCents,
+      totalBalanceCents: accountData.totalBalanceCents,
+      emergencyDraws: draws.map((d) => ({
+        id: String(d.id),
+        amountCents: Number(d.amount_cents),
+        reason: String(d.reason),
+        previousBudgetCents: Number(d.previous_budget_cents),
+        newBudgetCents: Number(d.new_budget_cents),
+        savingsName: String(d.savings_name || 'Savings Vault'),
+        expenseName: String(d.expense_name || 'Expense Account'),
+        txDate: String(d.tx_date),
+        createdAt: String(d.created_at),
+      })),
+    });
+  });
+
+  app.post('/api/money-flow/start-cycle', requireAuth, async (req: AuthedRequest, res) => {
+    const startDate = typeof req.body?.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.startDate)
+      ? req.body.startDate
+      : todayIso();
+    await db.run(
+      "UPDATE users SET cycle_mode = 'income_triggered', last_cycle_start_date = ?, updated_at = ? WHERE id = ?",
+      startDate,
+      new Date().toISOString(),
+      req.user!.id,
+    );
+    const updated = (await db.get<UserRow>('SELECT * FROM users WHERE id = ?', req.user!.id))!;
+    res.json({ user: sanitizeUser(updated), cycle: getActiveCycleForUser('income_triggered', startDate, Number(updated.monthly_start_day || 1), 0) });
+  });
+
+  app.post('/api/money-flow/distribute', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      incomeAccountId: z.string().min(1),
+      expenseAccountId: z.string().optional().nullable(),
+      savingsAccountId: z.string().optional().nullable(),
+      expenseAmountCents: nonNegCentsSchema.default(0),
+      savingsAmountCents: nonNegCentsSchema.default(0),
+      setStrictBudget: z.boolean().optional().default(true),
+      startNewCycle: z.boolean().optional().default(false),
+      recordIncomeCents: nonNegCentsSchema.optional().default(0),
+      incomeTitle: z.string().trim().max(100).optional().default('Income Received'),
+      txDate: isoDateSchema.default(todayIso()),
+      note: z.string().trim().max(240).optional().default(''),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid distribution details.' });
+      return;
+    }
+    const d = parsed.data;
+    if (d.expenseAmountCents <= 0 && d.savingsAmountCents <= 0 && d.recordIncomeCents <= 0) {
+      res.status(400).json({ error: 'Enter an expense budget or savings amount to distribute.' });
+      return;
+    }
+
+    const incAcc = await db.get<Record<string, unknown>>('SELECT * FROM accounts WHERE id = ? AND user_id = ?', d.incomeAccountId, req.user!.id);
+    if (!incAcc) {
+      res.status(400).json({ error: 'Primary Income Account not found.' });
+      return;
+    }
+    const cb = await db.get<{ id: string }>("SELECT id FROM cashbooks WHERE user_id = ? AND type = 'personal' LIMIT 1", req.user!.id);
+    if (!cb) {
+      res.status(400).json({ error: 'Personal ledger not found.' });
+      return;
+    }
+
+    const expAcc = d.expenseAccountId
+      ? await db.get<Record<string, unknown>>('SELECT * FROM accounts WHERE id = ? AND user_id = ?', d.expenseAccountId, req.user!.id)
+      : undefined;
+    const savAcc = d.savingsAccountId
+      ? await db.get<Record<string, unknown>>('SELECT * FROM accounts WHERE id = ? AND user_id = ?', d.savingsAccountId, req.user!.id)
+      : undefined;
+
+    if (d.expenseAmountCents > 0 && (!expAcc || expAcc.id === incAcc.id)) {
+      res.status(400).json({ error: 'Select a separate Secondary Expense Account for spending transfer.' });
+      return;
+    }
+    if (d.savingsAmountCents > 0 && (!savAcc || savAcc.id === incAcc.id)) {
+      res.status(400).json({ error: 'Select a separate Savings Wallet (e.g. PhonePe Wallet) for savings.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const transfers: Array<{ label: string; toAccountName: string; upiId: string; amountCents: number; note: string }> = [];
+
+    await db.transaction(async (tx) => {
+      // Optional: also log the incoming money right into Primary Account
+      if (d.recordIncomeCents > 0) {
+        const cat = await tx.get<{ id: string; name: string }>(
+          "SELECT id, name FROM categories WHERE user_id = ? AND type = 'income' AND name IN ('Monthly Amt', 'Pocket Money', 'Family') LIMIT 1",
+          req.user!.id,
+        );
+        await tx.run(
+          `INSERT INTO transactions (
+            id, user_id, cashbook_id, type, amount_cents, account_id, category_id, category_name,
+            title, note, tx_date, tx_time, affects_balance, created_at, updated_at
+          ) VALUES (?, ?, ?, 'income', ?, ?, ?, ?, ?, ?, ?, '10:00', 1, ?, ?)`,
+          createId('tx'),
+          req.user!.id,
+          cb.id,
+          d.recordIncomeCents,
+          String(incAcc.id),
+          cat?.id || null,
+          cat?.name || 'Monthly Amt',
+          d.incomeTitle || 'Income Received',
+          d.note || 'Logged & distributed via Money Flow',
+          d.txDate,
+          now,
+          now,
+        );
+      }
+
+      if (d.expenseAmountCents > 0 && expAcc) {
+        await tx.run(
+          `INSERT INTO transactions (
+            id, user_id, cashbook_id, type, amount_cents, account_id, to_account_id,
+            category_name, title, note, tx_date, tx_time, affects_balance, created_at, updated_at
+          ) VALUES (?, ?, ?, 'transfer', ?, ?, ?, 'Transfer', ?, ?, ?, '10:05', 1, ?, ?)`,
+          createId('tx'),
+          req.user!.id,
+          cb.id,
+          d.expenseAmountCents,
+          String(incAcc.id),
+          String(expAcc.id),
+          `Monthly budget → ${String(expAcc.name)}`,
+          d.note || 'Strict spending allocation from Primary Account',
+          d.txDate,
+          now,
+          now,
+        );
+        transfers.push({
+          label: 'Send Spending Budget',
+          toAccountName: String(expAcc.name),
+          upiId: String(expAcc.upi_id || ''),
+          amountCents: d.expenseAmountCents,
+          note: `Monthly Expense Budget (${d.txDate})`,
+        });
+      }
+
+      if (d.savingsAmountCents > 0 && savAcc) {
+        await tx.run(
+          `INSERT INTO transactions (
+            id, user_id, cashbook_id, type, amount_cents, account_id, to_account_id,
+            category_name, title, note, tx_date, tx_time, affects_balance, created_at, updated_at
+          ) VALUES (?, ?, ?, 'transfer', ?, ?, ?, 'Transfer', ?, ?, ?, '10:10', 1, ?, ?)`,
+          createId('tx'),
+          req.user!.id,
+          cb.id,
+          d.savingsAmountCents,
+          String(incAcc.id),
+          String(savAcc.id),
+          `Saved → ${String(savAcc.name)}`,
+          d.note || 'Auto-allocated savings to wallet',
+          d.txDate,
+          now,
+          now,
+        );
+        transfers.push({
+          label: 'Save to Wallet',
+          toAccountName: String(savAcc.name),
+          upiId: String(savAcc.upi_id || ''),
+          amountCents: d.savingsAmountCents,
+          note: `Pocketbook Savings (${d.txDate})`,
+        });
+      }
+
+      if (d.setStrictBudget && d.expenseAmountCents > 0) {
+        await tx.run(
+          'UPDATE users SET monthly_expense_budget_cents = ?, monthly_savings_target_cents = ?, updated_at = ? WHERE id = ?',
+          d.expenseAmountCents,
+          d.savingsAmountCents,
+          now,
+          req.user!.id,
+        );
+      }
+      if (d.startNewCycle) {
+        await tx.run(
+          "UPDATE users SET cycle_mode = 'income_triggered', last_cycle_start_date = ?, updated_at = ? WHERE id = ?",
+          d.txDate,
+          now,
+          req.user!.id,
+        );
+      }
+    });
+
+    const updatedUser = (await db.get<UserRow>('SELECT * FROM users WHERE id = ?', req.user!.id))!;
+    res.status(201).json({
+      ok: true,
+      user: sanitizeUser(updatedUser),
+      accounts: await getAccountsWithBalances(req.user!.id),
+      transfers,
+    });
+  });
+
+  app.post('/api/money-flow/emergency-boost', requireAuth, async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      amountCents: positiveCentsSchema,
+      reason: z.string().trim().min(2, 'Enter a short emergency reason').max(140),
+      savingsAccountId: z.string().min(1),
+      expenseAccountId: z.string().min(1),
+      txDate: isoDateSchema.default(todayIso()),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid emergency request.' });
+      return;
+    }
+    const d = parsed.data;
+    if (d.savingsAccountId === d.expenseAccountId) {
+      res.status(400).json({ error: 'Savings Vault and Expense Account must be different accounts.' });
+      return;
+    }
+
+    const accountData = await getAccountsWithBalances(req.user!.id);
+    const savAcc = accountData.accounts.find((a) => a.id === d.savingsAccountId);
+    const expAcc = accountData.accounts.find((a) => a.id === d.expenseAccountId);
+    if (!savAcc || !expAcc) {
+      res.status(404).json({ error: 'Selected account not found.' });
+      return;
+    }
+    if (savAcc.balanceCents < d.amountCents) {
+      res.status(400).json({
+        error: `Not enough balance in ${savAcc.name} (available: ${(savAcc.balanceCents / 100).toFixed(2)}).`,
+      });
+      return;
+    }
+
+    const cb = await db.get<{ id: string }>("SELECT id FROM cashbooks WHERE user_id = ? AND type = 'personal' LIMIT 1", req.user!.id);
+    if (!cb) {
+      res.status(400).json({ error: 'Personal ledger not found.' });
+      return;
+    }
+
+    const prevBudget = Number(req.user!.monthly_expense_budget_cents || 0);
+    const newBudget = prevBudget + d.amountCents;
+    const now = new Date().toISOString();
+
+    await db.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO transactions (
+          id, user_id, cashbook_id, type, amount_cents, account_id, to_account_id,
+          category_name, title, note, tx_date, tx_time, affects_balance, created_at, updated_at
+        ) VALUES (?, ?, ?, 'transfer', ?, ?, ?, 'Transfer', ?, ?, ?, '12:00', 1, ?, ?)`,
+        createId('tx'),
+        req.user!.id,
+        cb.id,
+        d.amountCents,
+        savAcc.id,
+        expAcc.id,
+        `Emergency Boost: ${d.reason}`,
+        `Deducted from ${savAcc.name} to expand strict spending budget`,
+        d.txDate,
+        now,
+        now,
+      );
+
+      await tx.run(
+        'UPDATE users SET monthly_expense_budget_cents = ?, updated_at = ? WHERE id = ?',
+        newBudget,
+        now,
+        req.user!.id,
+      );
+
+      await tx.run(
+        `INSERT INTO emergency_draws (
+          id, user_id, savings_account_id, expense_account_id, amount_cents, reason,
+          previous_budget_cents, new_budget_cents, tx_date, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        createId('emg'),
+        req.user!.id,
+        savAcc.id,
+        expAcc.id,
+        d.amountCents,
+        d.reason,
+        prevBudget,
+        newBudget,
+        d.txDate,
+        now,
+      );
+      await logSecurityEvent(tx, req.user!.id, 'emergency_budget_boost', getClientIp(req), `Emergency boost of ${d.amountCents / 100}: ${d.reason}`);
+    });
+
+    const updatedUser = (await db.get<UserRow>('SELECT * FROM users WHERE id = ?', req.user!.id))!;
+    res.status(201).json({
+      ok: true,
+      user: sanitizeUser(updatedUser),
+      accounts: await getAccountsWithBalances(req.user!.id),
+      previousBudgetCents: prevBudget,
+      newBudgetCents: newBudget,
+      upiTransfer: {
+        label: 'Move Emergency Funds',
+        toAccountName: expAcc.name,
+        upiId: expAcc.upiId || '',
+        amountCents: d.amountCents,
+        note: `Emergency: ${d.reason}`,
+      },
+    });
   });
 
   // ---------------- FULL BACKUP EXPORT ----------------

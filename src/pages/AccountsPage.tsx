@@ -7,6 +7,7 @@ import {
   CreditCard,
   Edit2,
   Plus,
+  QrCode,
   Smartphone,
   Star,
   Trash2,
@@ -14,9 +15,10 @@ import {
 import { api } from '../lib/api';
 import { accountTypeLabel, CATEGORY_COLOR_SWATCHES, centsToInput, COMMON_BANKS, formatMoney, parseAmountToCents } from '../lib/format';
 import { useApp } from '../context/AuthContext';
-import type { Account, AccountType } from '../types';
+import type { Account, AccountRole, AccountType, UpiTransferInstruction } from '../types';
 import { Badge, Button, Card, Input, Modal, Select } from '../components/ui';
 import { AnimatedMoney } from '../components/AnimatedNumber';
+import { UpiTransferModal } from '../components/UpiTransferModal';
 
 export function AccountsPage() {
   const { user, accounts, totalBalanceCents, bankTotalCents, cashTotalCents, bumpData, openTxModal, setRoute, setFilterAccountId, toast } =
@@ -31,6 +33,9 @@ export function AccountsPage() {
   const [last4, setLast4] = useState('');
   const [opening, setOpening] = useState('0');
   const [color, setColor] = useState('#1B5E48');
+  const [role, setRole] = useState<AccountRole>('general');
+  const [upiId, setUpiId] = useState('');
+  const [upiPreview, setUpiPreview] = useState<UpiTransferInstruction | null>(null);
   const [isDefault, setIsDefault] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -42,6 +47,8 @@ export function AccountsPage() {
     setBankName(defaultType === 'cash' ? 'Physical Cash' : COMMON_BANKS[0]);
     setLast4('');
     setOpening('0');
+    setRole(defaultType === 'wallet' ? 'savings' : 'general');
+    setUpiId('');
     setColor(defaultType === 'cash' ? '#9A6B16' : '#1B5E48');
     setIsDefault(false);
     setError('');
@@ -55,6 +62,8 @@ export function AccountsPage() {
     setBankName(acc.bankName || '');
     setLast4(acc.accountLast4 || '');
     setOpening(centsToInput(acc.openingBalanceCents) || '0');
+    setRole(acc.role || 'general');
+    setUpiId(acc.upiId || '');
     setColor(acc.color || '#1B5E48');
     setIsDefault(acc.isDefault);
     setError('');
@@ -76,6 +85,8 @@ export function AccountsPage() {
         bankName: bankName.trim(),
         accountLast4: last4.replace(/\D/g, '').slice(-4),
         openingBalanceCents: parseAmountToCents(opening),
+        role,
+        upiId: upiId.trim(),
         isDefault,
         color,
       };
@@ -178,13 +189,17 @@ export function AccountsPage() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-sm font-semibold text-[var(--ink)] truncate">{acc.name}</h3>
-                    {acc.isDefault && <Badge tone="accent">Default</Badge>}
+                    {acc.role === 'income' && <Badge tone="accent">Income Hub</Badge>}
+                    {acc.role === 'expense' && <Badge tone="expense">Expense Acct</Badge>}
+                    {acc.role === 'savings' && <Badge tone="income">Savings Vault</Badge>}
+                    {acc.isDefault && <Badge tone="neutral">Default</Badge>}
                     {acc.isArchived && <Badge tone="neutral">Archived</Badge>}
                   </div>
                   <p className="text-xs text-[var(--ink-muted)] truncate mt-0.5">
                     {accountTypeLabel(acc.type)}
                     {acc.bankName && acc.type !== 'cash' ? ` · ${acc.bankName}` : ''}
                     {acc.accountLast4 ? ` ••${acc.accountLast4}` : ''}
+                    {acc.upiId ? ` · ${acc.upiId}` : ''}
                   </p>
                 </div>
               </div>
@@ -229,6 +244,23 @@ export function AccountsPage() {
                 <Button size="sm" variant="ghost" onClick={() => openTxModal({ type: 'income', accountId: acc.id })}>
                   + Income
                 </Button>
+                {acc.type !== 'cash' && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      setUpiPreview({
+                        label: `Transfer to ${acc.name}`,
+                        toAccountName: acc.name,
+                        upiId: acc.upiId || '',
+                        amountCents: 50000,
+                        note: `Pocketbook → ${acc.name}`,
+                      })
+                    }
+                  >
+                    <QrCode className="w-3.5 h-3.5" /> UPI
+                  </Button>
+                )}
               </div>
               <div className="flex items-center gap-1">
                 {!acc.isDefault && !acc.isArchived && (
@@ -320,6 +352,22 @@ export function AccountsPage() {
             value={opening}
             onChange={(e) => setOpening(e.target.value)}
           />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <Select label="Account Role (Money Flow)" value={role} onChange={(e) => setRole(e.target.value as AccountRole)}>
+              <option value="general">General Account</option>
+              <option value="income">Primary — Income Hub</option>
+              <option value="expense">Secondary — Expense Account</option>
+              <option value="savings">PhonePe / Savings Vault</option>
+            </Select>
+            {type !== 'cash' && (
+              <Input
+                label="UPI ID (for 1-tap PhonePe)"
+                placeholder="name@ybl"
+                value={upiId}
+                onChange={(e) => setUpiId(e.target.value)}
+              />
+            )}
+          </div>
           <div>
             <span className="block text-xs font-medium text-[var(--ink-secondary)] mb-1.5">Color Tag</span>
             <div className="flex gap-2">
@@ -348,6 +396,13 @@ export function AccountsPage() {
           </div>
         </form>
       </Modal>
+
+      <UpiTransferModal
+        open={Boolean(upiPreview)}
+        onClose={() => setUpiPreview(null)}
+        instruction={upiPreview}
+        currency={currency}
+      />
     </div>
   );
 }

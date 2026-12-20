@@ -26,6 +26,7 @@ export function SettingsPage() {
   const [collegeName, setCollegeName] = useState(user?.collegeName || '');
   const [currency, setCurrency] = useState(user?.currency || 'INR');
   const [monthlyStartDay, setMonthlyStartDay] = useState(user?.monthlyStartDay || 1);
+  const [cycleMode, setCycleMode] = useState<'fixed_day' | 'income_triggered'>(user?.cycleMode || 'fixed_day');
   const [savingGeneral, setSavingGeneral] = useState(false);
 
   // Categories
@@ -58,7 +59,7 @@ export function SettingsPage() {
     e.preventDefault();
     setSavingGeneral(true);
     try {
-      await updateProfile({ name: name.trim(), collegeName: collegeName.trim(), currency, monthlyStartDay });
+      await updateProfile({ name: name.trim(), collegeName: collegeName.trim(), currency, monthlyStartDay, cycleMode });
       toast('Preferences saved as default');
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Unable to save preferences', 'error');
@@ -184,6 +185,14 @@ export function SettingsPage() {
                 ))}
               </Select>
             </div>
+            <Select
+              label="Cycle Mode"
+              value={cycleMode}
+              onChange={(e) => setCycleMode(e.target.value as 'fixed_day' | 'income_triggered')}
+            >
+              <option value="fixed_day">Fixed Day of Month (resets on the day above)</option>
+              <option value="income_triggered">Income-Triggered (new month starts whenever income arrives)</option>
+            </Select>
             <p className="text-xs text-[var(--ink-muted)]">
               Tip: If your family sends pocket money on the 5th of each month, set your monthly start date to Day 5 so your budgets and dashboard reset right on allowance day.
             </p>

@@ -305,4 +305,74 @@ describe('Pocketbook API & Security Suite', () => {
     assert.equal(dash.status, 200);
     assert.ok(dash.json.insights);
   });
+
+  it('supports Primary -> Secondary Expense + PhonePe Savings distribute, income-triggered cycle, and emergency boost', async () => {
+    // Add Secondary Expense Bank + PhonePe Savings Vault
+    const addExp = await req('POST', '/api/accounts', {
+      cookie: cookieA,
+      body: { name: 'HDFC Expense', type: 'bank', bankName: 'HDFC', role: 'expense', upiId: 'student@ybl', openingBalanceCents: 0 },
+    });
+    assert.equal(addExp.status, 201);
+    const expAcc = (addExp.json.accounts as Array<{ id: string; role: string }>).find((a) => a.role === 'expense')!;
+
+    const addSav = await req('POST', '/api/accounts', {
+      cookie: cookieA,
+      body: { name: 'PhonePe Wallet', type: 'wallet', bankName: 'PhonePe', role: 'savings', upiId: 'student-save@ybl', openingBalanceCents: 0 },
+    });
+    assert.equal(addSav.status, 201);
+    const savAcc = (addSav.json.accounts as Array<{ id: string; role: string }>).find((a) => a.role === 'savings')!;
+
+    // Distribute ₹10,000 incoming into ₹4,000 Expense Budget + ₹6,000 PhonePe Savings Vault & start cycle today
+    const dist = await req('POST', '/api/money-flow/distribute', {
+      cookie: cookieA,
+      body: {
+        incomeAccountId: bankAccId,
+        expenseAccountId: expAcc.id,
+        savingsAccountId: savAcc.id,
+        recordIncomeCents: 1000000,
+        incomeTitle: 'Allowance Received',
+        expenseAmountCents: 400000,
+        savingsAmountCents: 600000,
+        setStrictBudget: true,
+        startNewCycle: true,
+      },
+    });
+    assert.equal(dist.status, 201);
+    assert.equal((dist.json.user as { cycleMode: string; monthlyExpenseBudgetCents: number }).cycleMode, 'income_triggered');
+    assert.equal((dist.json.user as { monthlyExpenseBudgetCents: number }).monthlyExpenseBudgetCents, 400000);
+    assert.equal((dist.json.transfers as unknown[]).length, 2);
+
+    // Emergency boost ₹500 from PhonePe Savings Vault -> Expense Account
+    const emg = await req('POST', '/api/money-flow/emergency-boost', {
+      cookie: cookieA,
+      body: {
+        amountCents: 50000,
+        reason: 'Medical checkup',
+        savingsAccountId: savAcc.id,
+        expenseAccountId: expAcc.id,
+      },
+    });
+    assert.equal(emg.status, 201);
+    assert.equal(emg.json.previousBudgetCents, 400000);
+    assert.equal(emg.json.newBudgetCents, 450000);
+
+    // Summary reflects exact balances: Expense Acct = ₹4,500, Savings Vault = ₹5,500, 1 emergency draw logged
+    const summary = await req('GET', '/api/money-flow/summary', { cookie: cookieA });
+    assert.equal(summary.status, 200);
+    assert.equal((summary.json.expenseAccount as { balanceCents: number }).balanceCents, 450000);
+    assert.equal((summary.json.savingsAccount as { balanceCents: number }).balanceCents, 550000);
+    assert.equal((summary.json.emergencyDraws as unknown[]).length, 1);
+
+    // Blocks emergency boost larger than Savings Vault balance
+    const tooBig = await req('POST', '/api/money-flow/emergency-boost', {
+      cookie: cookieA,
+      body: {
+        amountCents: 99999999,
+        reason: 'Too large',
+        savingsAccountId: savAcc.id,
+        expenseAccountId: expAcc.id,
+      },
+    });
+    assert.equal(tooBig.status, 400);
+  });
 });

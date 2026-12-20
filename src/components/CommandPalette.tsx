@@ -155,6 +155,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         },
       },
       nav('dashboard', 'Dashboard', <LayoutDashboard className="w-4 h-4" />, 'home overview balance'),
+      nav('money-flow', 'Money Flow (Split & PhonePe QR)', <ArrowRightLeft className="w-4 h-4" />, 'distribute primary secondary wallet phonepe emergency cycle'),
       nav('transactions', 'Transactions', <ListOrdered className="w-4 h-4" />, 'history search filter csv'),
       nav('calendar', 'Calendar', <CalendarDays className="w-4 h-4" />, 'dates daily month'),
       nav('accounts', 'Accounts & Cash', <Landmark className="w-4 h-4" />, 'bank wallet upi sbi hdfc'),
