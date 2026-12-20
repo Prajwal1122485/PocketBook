@@ -312,10 +312,10 @@ export function AccountsPage() {
       >
         <form onSubmit={saveAccount} className="space-y-4">
           {error && <div className="px-3 py-2 rounded-lg bg-[var(--expense-soft)] text-[var(--expense)] text-xs font-medium">{error}</div>}
-          <Select label="Source Type" value={type} disabled={Boolean(editing)} onChange={(e) => setType(e.target.value as AccountType)}>
+          <Select label="Source Type" value={type} onChange={(e) => setType(e.target.value as AccountType)}>
             <option value="bank">Bank Account</option>
             <option value="upi">UPI / Payments Account</option>
-            <option value="wallet">Digital Wallet</option>
+            <option value="wallet">Digital Wallet (e.g. PhonePe Wallet)</option>
             <option value="cash">Cash Pouch</option>
           </Select>
           <Input
@@ -361,8 +361,9 @@ export function AccountsPage() {
             </Select>
             {type !== 'cash' && (
               <Input
-                label="UPI ID (for 1-tap PhonePe)"
-                placeholder="name@ybl"
+                label="UPI ID (optional · for 1-tap PhonePe)"
+                placeholder="e.g. yourname@ybl"
+                hint="Only used to pre-fill PhonePe / QR transfers. Leave blank if not needed."
                 value={upiId}
                 onChange={(e) => setUpiId(e.target.value)}
               />

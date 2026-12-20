@@ -605,6 +605,7 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     }
     const schema = z.object({
       name: z.string().trim().min(1).max(60).optional(),
+      type: z.enum(['bank', 'cash', 'upi', 'wallet']).optional(),
       bankName: z.string().trim().max(80).optional(),
       accountLast4: z.string().trim().max(4).optional(),
       openingBalanceCents: nonNegCentsSchema.optional(),
@@ -628,10 +629,11 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     }
     await db.run(
       `UPDATE accounts SET
-        name = ?, bank_name = ?, account_last4 = ?, opening_balance_cents = ?,
+        name = ?, type = ?, bank_name = ?, account_last4 = ?, opening_balance_cents = ?,
         is_default = ?, is_archived = ?, role = ?, upi_id = ?, color = ?
        WHERE id = ? AND user_id = ?`,
       d.name ?? String(existing.name),
+      d.type ?? String(existing.type),
       d.bankName ?? String(existing.bank_name || ''),
       d.accountLast4 !== undefined ? d.accountLast4.replace(/\D/g, '').slice(-4) : String(existing.account_last4 || ''),
       d.openingBalanceCents ?? Number(existing.opening_balance_cents || 0),
