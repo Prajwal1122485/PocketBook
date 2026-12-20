@@ -226,6 +226,13 @@ export interface MoneyFlowSummary {
   cycleExpenseCents: number;
   budgetRemainingCents: number;
   totalBalanceCents: number;
+  lastAction?: {
+    id: string;
+    actionType: string;
+    label: string;
+    createdAt: string;
+  } | null;
+  undoCount?: number;
   emergencyDraws: Array<{
     id: string;
     amountCents: number;

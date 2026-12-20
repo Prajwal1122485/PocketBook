@@ -9,6 +9,7 @@ import {
   QrCode,
   ShieldCheck,
   Sparkles,
+  Undo2,
   Wallet,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -48,6 +49,7 @@ export function MoneyFlowPage() {
   const [emgAmount, setEmgAmount] = useState('');
   const [emgReason, setEmgReason] = useState('');
   const [emgBusy, setEmgBusy] = useState(false);
+  const [undoBusy, setUndoBusy] = useState(false);
 
   async function loadSummary() {
     try {
@@ -179,6 +181,27 @@ export function MoneyFlowPage() {
     }
   }
 
+  async function handleUndoLastAction() {
+    if (!data?.lastAction) return;
+    if (!window.confirm(`Reset & undo this action?\n\n"${data.lastAction.label}"\n\nAll balances, budget limits, and cycle dates from this action will revert cleanly.`)) {
+      return;
+    }
+    setUndoBusy(true);
+    try {
+      const res = await api<{ undoneLabel: string; user: User }>('/api/money-flow/undo', {
+        method: 'POST',
+      });
+      setUser(res.user);
+      setRecentUpiTransfers([]);
+      bumpData();
+      toast(`Undid: ${res.undoneLabel}`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Unable to undo previous action', 'error');
+    } finally {
+      setUndoBusy(false);
+    }
+  }
+
   if (loading || !data) {
     return (
       <div className="space-y-4 animate-in">
@@ -206,6 +229,21 @@ export function MoneyFlowPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!data.lastAction || undoBusy}
+            onClick={() => void handleUndoLastAction()}
+            title={data.lastAction ? `Undo: ${data.lastAction.label}` : 'No previous action to undo'}
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+            {undoBusy ? 'Reverting...' : 'Undo Last Action'}
+            {(data.undoCount || 0) > 0 && (
+              <span className="text-[0.65rem] font-mono-nums px-1.5 py-0.2 rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+                {data.undoCount}
+              </span>
+            )}
+          </Button>
           <Button size="sm" variant="outline" onClick={() => setRoute('accounts')}>
             Setup Roles &amp; UPI IDs
           </Button>
@@ -222,6 +260,26 @@ export function MoneyFlowPage() {
           </Button>
         </div>
       </div>
+
+      {/* Undo previous action strip */}
+      {data.lastAction && (
+        <div className="px-4 py-2.5 rounded-xl bg-[var(--surface)] border border-[var(--border)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs tab-enter">
+          <span className="text-[var(--ink-secondary)] flex items-center gap-2 min-w-0">
+            <Undo2 className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            <span className="truncate">
+              Last action: <strong className="text-[var(--ink)]">{data.lastAction.label}</strong>
+            </span>
+          </span>
+          <button
+            type="button"
+            disabled={undoBusy}
+            onClick={() => void handleUndoLastAction()}
+            className="font-semibold text-[var(--accent)] hover:underline cursor-pointer shrink-0 text-left sm:text-right"
+          >
+            Reset to previous state
+          </button>
+        </div>
+      )}
 
       {/* Missing setup guidance */}
       {(missingSecondary || missingSavings) && (

@@ -374,5 +374,22 @@ describe('Pocketbook API & Security Suite', () => {
       },
     });
     assert.equal(tooBig.status, 400);
+
+    // Undo Emergency Boost -> budget reverts from 4500 to 4000, Savings Vault reverts to 6000, Expense Acct to 4000!
+    const undo1 = await req('POST', '/api/money-flow/undo', { cookie: cookieA });
+    assert.equal(undo1.status, 200);
+    assert.equal((undo1.json.user as { monthlyExpenseBudgetCents: number }).monthlyExpenseBudgetCents, 400000);
+    const afterUndo1 = await req('GET', '/api/money-flow/summary', { cookie: cookieA });
+    assert.equal((afterUndo1.json.expenseAccount as { balanceCents: number }).balanceCents, 400000);
+    assert.equal((afterUndo1.json.savingsAccount as { balanceCents: number }).balanceCents, 600000);
+    assert.equal((afterUndo1.json.emergencyDraws as unknown[]).length, 0);
+
+    // Multi-step undo: Undo Distribute -> reverts Expense Acct & Savings Vault to 0 and budget to 0!
+    const undo2 = await req('POST', '/api/money-flow/undo', { cookie: cookieA });
+    assert.equal(undo2.status, 200);
+    assert.equal((undo2.json.user as { monthlyExpenseBudgetCents: number }).monthlyExpenseBudgetCents, 0);
+    const afterUndo2 = await req('GET', '/api/money-flow/summary', { cookie: cookieA });
+    assert.equal((afterUndo2.json.expenseAccount as { balanceCents: number }).balanceCents, 0);
+    assert.equal((afterUndo2.json.savingsAccount as { balanceCents: number }).balanceCents, 0);
   });
 });

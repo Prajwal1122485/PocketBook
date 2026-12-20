@@ -1948,6 +1948,15 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     const strictBudgetCents = Number(user.monthly_expense_budget_cents || 0);
     const spentCents = Number(cycleTotals?.exp || 0);
 
+    const lastActionRow = await db.get<Record<string, unknown>>(
+      'SELECT id, action_type, label, created_at FROM money_flow_actions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
+      user.id,
+    );
+    const undoCountRow = await db.get<{ c: number | string }>(
+      'SELECT COUNT(*) as c FROM money_flow_actions WHERE user_id = ?',
+      user.id,
+    );
+
     res.json({
       cycle,
       cycleMode: user.cycle_mode === 'income_triggered' ? 'income_triggered' : 'fixed_day',
@@ -1962,6 +1971,15 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       cycleExpenseCents: spentCents,
       budgetRemainingCents: strictBudgetCents - spentCents,
       totalBalanceCents: accountData.totalBalanceCents,
+      lastAction: lastActionRow
+        ? {
+            id: String(lastActionRow.id),
+            actionType: String(lastActionRow.action_type),
+            label: String(lastActionRow.label),
+            createdAt: String(lastActionRow.created_at),
+          }
+        : null,
+      undoCount: Number(undoCountRow?.c || 0),
       emergencyDraws: draws.map((d) => ({
         id: String(d.id),
         amountCents: Number(d.amount_cents),
@@ -1980,12 +1998,30 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     const startDate = typeof req.body?.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.startDate)
       ? req.body.startDate
       : todayIso();
-    await db.run(
-      "UPDATE users SET cycle_mode = 'income_triggered', last_cycle_start_date = ?, updated_at = ? WHERE id = ?",
-      startDate,
-      new Date().toISOString(),
-      req.user!.id,
-    );
+    const prev = req.user!;
+    const now = new Date().toISOString();
+    await db.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO money_flow_actions (
+          id, user_id, action_type, label, created_tx_ids_json,
+          prev_budget_cents, prev_savings_target_cents, prev_cycle_mode, prev_last_cycle_start_date, created_at
+        ) VALUES (?, ?, 'start_cycle', ?, '[]', ?, ?, ?, ?, ?)`,
+        createId('mfa'),
+        prev.id,
+        `Started new cycle (${startDate})`,
+        Number(prev.monthly_expense_budget_cents || 0),
+        Number(prev.monthly_savings_target_cents || 0),
+        prev.cycle_mode || 'fixed_day',
+        String(prev.last_cycle_start_date || ''),
+        now,
+      );
+      await tx.run(
+        "UPDATE users SET cycle_mode = 'income_triggered', last_cycle_start_date = ?, updated_at = ? WHERE id = ?",
+        startDate,
+        now,
+        prev.id,
+      );
+    });
     const updated = (await db.get<UserRow>('SELECT * FROM users WHERE id = ?', req.user!.id))!;
     res.json({ user: sanitizeUser(updated), cycle: getActiveCycleForUser('income_triggered', startDate, Number(updated.monthly_start_day || 1), 0) });
   });
@@ -2043,6 +2079,8 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     }
 
     const now = new Date().toISOString();
+    const prev = req.user!;
+    const createdTxIds: string[] = [];
     const transfers: Array<{ label: string; toAccountName: string; upiId: string; amountCents: number; note: string }> = [];
 
     await db.transaction(async (tx) => {
@@ -2052,12 +2090,14 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
           "SELECT id, name FROM categories WHERE user_id = ? AND type = 'income' AND name IN ('Monthly Amt', 'Pocket Money', 'Family') LIMIT 1",
           req.user!.id,
         );
+        const incTxId = createId('tx');
+        createdTxIds.push(incTxId);
         await tx.run(
           `INSERT INTO transactions (
             id, user_id, cashbook_id, type, amount_cents, account_id, category_id, category_name,
             title, note, tx_date, tx_time, affects_balance, created_at, updated_at
           ) VALUES (?, ?, ?, 'income', ?, ?, ?, ?, ?, ?, ?, '10:00', 1, ?, ?)`,
-          createId('tx'),
+          incTxId,
           req.user!.id,
           cb.id,
           d.recordIncomeCents,
@@ -2073,12 +2113,14 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       }
 
       if (d.expenseAmountCents > 0 && expAcc) {
+        const expTxId = createId('tx');
+        createdTxIds.push(expTxId);
         await tx.run(
           `INSERT INTO transactions (
             id, user_id, cashbook_id, type, amount_cents, account_id, to_account_id,
             category_name, title, note, tx_date, tx_time, affects_balance, created_at, updated_at
           ) VALUES (?, ?, ?, 'transfer', ?, ?, ?, 'Transfer', ?, ?, ?, '10:05', 1, ?, ?)`,
-          createId('tx'),
+          expTxId,
           req.user!.id,
           cb.id,
           d.expenseAmountCents,
@@ -2100,12 +2142,14 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
       }
 
       if (d.savingsAmountCents > 0 && savAcc) {
+        const savTxId = createId('tx');
+        createdTxIds.push(savTxId);
         await tx.run(
           `INSERT INTO transactions (
             id, user_id, cashbook_id, type, amount_cents, account_id, to_account_id,
             category_name, title, note, tx_date, tx_time, affects_balance, created_at, updated_at
           ) VALUES (?, ?, ?, 'transfer', ?, ?, ?, 'Transfer', ?, ?, ?, '10:10', 1, ?, ?)`,
-          createId('tx'),
+          savTxId,
           req.user!.id,
           cb.id,
           d.savingsAmountCents,
@@ -2125,6 +2169,27 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
           note: `Pocketbook Savings (${d.txDate})`,
         });
       }
+
+      const parts: string[] = [];
+      if (d.expenseAmountCents > 0) parts.push(`${(d.expenseAmountCents / 100).toFixed(0)} budget`);
+      if (d.savingsAmountCents > 0) parts.push(`${(d.savingsAmountCents / 100).toFixed(0)} savings`);
+      if (d.recordIncomeCents > 0) parts.push(`+${(d.recordIncomeCents / 100).toFixed(0)} income`);
+
+      await tx.run(
+        `INSERT INTO money_flow_actions (
+          id, user_id, action_type, label, created_tx_ids_json,
+          prev_budget_cents, prev_savings_target_cents, prev_cycle_mode, prev_last_cycle_start_date, created_at
+        ) VALUES (?, ?, 'distribute', ?, ?, ?, ?, ?, ?, ?)`,
+        createId('mfa'),
+        prev.id,
+        `Distributed (${parts.join(', ')})`,
+        JSON.stringify(createdTxIds),
+        Number(prev.monthly_expense_budget_cents || 0),
+        Number(prev.monthly_savings_target_cents || 0),
+        prev.cycle_mode || 'fixed_day',
+        String(prev.last_cycle_start_date || ''),
+        now,
+      );
 
       if (d.setStrictBudget && d.expenseAmountCents > 0) {
         await tx.run(
@@ -2196,6 +2261,9 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
     const prevBudget = Number(req.user!.monthly_expense_budget_cents || 0);
     const newBudget = prevBudget + d.amountCents;
     const now = new Date().toISOString();
+    const prev = req.user!;
+    const emgTxId = createId('tx');
+    const emgDrawId = createId('emg');
 
     await db.transaction(async (tx) => {
       await tx.run(
@@ -2203,7 +2271,7 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
           id, user_id, cashbook_id, type, amount_cents, account_id, to_account_id,
           category_name, title, note, tx_date, tx_time, affects_balance, created_at, updated_at
         ) VALUES (?, ?, ?, 'transfer', ?, ?, ?, 'Transfer', ?, ?, ?, '12:00', 1, ?, ?)`,
-        createId('tx'),
+        emgTxId,
         req.user!.id,
         cb.id,
         d.amountCents,
@@ -2228,7 +2296,7 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
           id, user_id, savings_account_id, expense_account_id, amount_cents, reason,
           previous_budget_cents, new_budget_cents, tx_date, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        createId('emg'),
+        emgDrawId,
         req.user!.id,
         savAcc.id,
         expAcc.id,
@@ -2237,6 +2305,23 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
         prevBudget,
         newBudget,
         d.txDate,
+        now,
+      );
+
+      await tx.run(
+        `INSERT INTO money_flow_actions (
+          id, user_id, action_type, label, created_tx_ids_json, emergency_draw_id,
+          prev_budget_cents, prev_savings_target_cents, prev_cycle_mode, prev_last_cycle_start_date, created_at
+        ) VALUES (?, ?, 'emergency_boost', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        createId('mfa'),
+        prev.id,
+        `Emergency Boost (${(d.amountCents / 100).toFixed(0)}): ${d.reason}`,
+        JSON.stringify([emgTxId]),
+        emgDrawId,
+        prevBudget,
+        Number(prev.monthly_savings_target_cents || 0),
+        prev.cycle_mode || 'fixed_day',
+        String(prev.last_cycle_start_date || ''),
         now,
       );
       await logSecurityEvent(tx, req.user!.id, 'emergency_budget_boost', getClientIp(req), `Emergency boost of ${d.amountCents / 100}: ${d.reason}`);
@@ -2256,6 +2341,59 @@ export function createApp(db: DbClient, options?: { staticDir?: string }) {
         amountCents: d.amountCents,
         note: `Emergency: ${d.reason}`,
       },
+    });
+  });
+
+  // Undo / reset to previous state in Money Flow (supports multi-step undo stack!)
+  app.post('/api/money-flow/undo', requireAuth, async (req: AuthedRequest, res) => {
+    const last = await db.get<Record<string, unknown>>(
+      'SELECT * FROM money_flow_actions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
+      req.user!.id,
+    );
+    if (!last) {
+      res.status(404).json({ error: 'No previous Money Flow action to undo.' });
+      return;
+    }
+
+    let txIds: string[] = [];
+    try {
+      txIds = JSON.parse(String(last.created_tx_ids_json || '[]'));
+    } catch {
+      txIds = [];
+    }
+
+    await db.transaction(async (tx) => {
+      for (const txId of txIds) {
+        await tx.run('DELETE FROM transactions WHERE id = ? AND user_id = ?', txId, req.user!.id);
+      }
+      if (last.emergency_draw_id) {
+        await tx.run('DELETE FROM emergency_draws WHERE id = ? AND user_id = ?', String(last.emergency_draw_id), req.user!.id);
+      }
+      await tx.run(
+        `UPDATE users SET
+          monthly_expense_budget_cents = ?,
+          monthly_savings_target_cents = ?,
+          cycle_mode = ?,
+          last_cycle_start_date = ?,
+          updated_at = ?
+         WHERE id = ?`,
+        Number(last.prev_budget_cents || 0),
+        Number(last.prev_savings_target_cents || 0),
+        String(last.prev_cycle_mode || 'fixed_day'),
+        String(last.prev_last_cycle_start_date || ''),
+        new Date().toISOString(),
+        req.user!.id,
+      );
+      await tx.run('DELETE FROM money_flow_actions WHERE id = ? AND user_id = ?', String(last.id), req.user!.id);
+      await logSecurityEvent(tx, req.user!.id, 'money_flow_undo', getClientIp(req), `Reverted: ${String(last.label)}`);
+    });
+
+    const updatedUser = (await db.get<UserRow>('SELECT * FROM users WHERE id = ?', req.user!.id))!;
+    res.json({
+      ok: true,
+      undoneLabel: String(last.label),
+      user: sanitizeUser(updatedUser),
+      accounts: await getAccountsWithBalances(req.user!.id),
     });
   });
 

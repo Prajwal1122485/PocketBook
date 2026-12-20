@@ -215,6 +215,20 @@ export async function initDatabase(options?: string | { dbPath?: string; databas
       tx_date TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS money_flow_actions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      action_type TEXT NOT NULL,
+      label TEXT NOT NULL,
+      created_tx_ids_json TEXT NOT NULL DEFAULT '[]',
+      emergency_draw_id TEXT,
+      prev_budget_cents ${moneyCol} NOT NULL DEFAULT 0,
+      prev_savings_target_cents ${moneyCol} NOT NULL DEFAULT 0,
+      prev_cycle_mode TEXT NOT NULL DEFAULT 'fixed_day',
+      prev_last_cycle_start_date TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
   `);
 
   // Safe, idempotent migrations for existing PostgreSQL & SQLite databases
